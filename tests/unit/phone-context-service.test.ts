@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { PhoneContextService } from '../../worker/src/services/phone-context-service.js';
+import { PhoneContextService, toE164 } from '../../worker/src/services/phone-context-service.js';
 
 function mockFetch(response: unknown, ok = true) {
   return vi.fn().mockResolvedValue({
@@ -158,6 +158,50 @@ describe('PhoneContextService', () => {
       const firstCallUrl = fetchMock.mock.calls[0][0] as string;
       expect(firstCallUrl).toContain('phoneNumbers');
       expect(firstCallUrl).toContain('%2B15551234567');
+      // Quo takes list parameters as repeated keys, never JSON text.
+      expect(firstCallUrl).not.toContain('%5B');
+      expect(new URL(firstCallUrl).searchParams.getAll('phoneNumbers')).toEqual(['+15551234567']);
+    });
+
+    it('does not fail the read when only the optional conversations lookup fails', async () => {
+      const fetchMock = vi.fn().mockImplementation(async (u: string) => (new URL(u).pathname === '/v1/conversations'
+        ? { ok: false, status: 404, json: async () => ({}) }
+        : { ok: true, status: 200, json: async () => ({ data: [], totalItems: 0, nextPageToken: null }) }));
+      vi.stubGlobal('fetch', fetchMock);
+      expect(await new PhoneContextService('sk-test-key', 'PN123').fetchContextResult('+15551234567')).toEqual({ status: 'ok', text: '' });
+      expect(fetchMock.mock.calls.some(([u]) => new URL(String(u)).pathname === '/v1/conversations')).toBe(true);
+    });
+
+    it('still fails the read when a required lookup fails alongside the optional one', async () => {
+      const fetchMock = vi.fn().mockImplementation(async (u: string) => {
+        const path = new URL(u).pathname;
+        if (path === '/v1/conversations') return { ok: false, status: 404, json: async () => ({}) };
+        if (path === '/v1/messages') return { ok: false, status: 401, json: async () => ({}) };
+        return { ok: true, status: 200, json: async () => ({ data: [], totalItems: 0, nextPageToken: null }) };
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      expect(await new PhoneContextService('sk-test-key', 'PN123').fetchContextResult('+15551234567')).toMatchObject({ status: 'failed', reason: expect.stringContaining('HTTP 401') });
+    });
+
+    it('sends participants as a plain list', async () => {
+      const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ data: [], totalItems: 0, nextPageToken: null }) });
+      vi.stubGlobal('fetch', fetchMock);
+      await new PhoneContextService('sk-test-key', 'PN123').fetchActivityResult('(773) 555-0100');
+      const urls = fetchMock.mock.calls.map((c) => new URL(String(c[0])));
+      const withParticipants = urls.filter((u) => u.searchParams.has('participants'));
+      expect(withParticipants.length).toBeGreaterThan(0);
+      for (const u of withParticipants) expect(u.searchParams.getAll('participants')).toEqual(['+17735550100']);
+    });
+
+    it('reports why a read failed', async () => {
+      const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 401, json: async () => ({}) });
+      vi.stubGlobal('fetch', fetchMock);
+      const service = new PhoneContextService('sk-bad-key', 'PN123');
+      const result = await service.fetchContextResult('(773) 555-0100');
+      expect(result).toEqual({ status: 'failed', reason: expect.stringContaining('rejected the API key (HTTP 401)') });
+      const urls = fetchMock.mock.calls.map((c) => String(c[0]));
+      expect(urls.some((u) => u.includes('%5B'))).toBe(false);
+      expect(JSON.stringify(result)).not.toContain('sk-bad-key');
     });
 
     it('returns conversations-only fallback when messages and calls are unavailable', async () => {
@@ -179,6 +223,92 @@ describe('PhoneContextService', () => {
 
       expect(result).toContain('[Conversation Threads Found: 1]');
       expect(result).toContain('Test Customer');
+    });
+  });
+
+  describe('without QUO_PHONE_NUMBER_ID', () => {
+    const empty = { data: [], totalItems: 0, nextPageToken: null };
+    const route = (handlers: Record<string, unknown>) => vi.fn().mockImplementation(async (url: string) => {
+      const path = new URL(url).pathname.replace('/v1', '');
+      const params = new URL(url).searchParams;
+      const key = `${path}${params.get('phoneNumberId') ? `@${params.get('phoneNumberId')}` : ''}`;
+      if (!(key in handlers)) return { ok: true, json: () => Promise.resolve(empty) };
+      const value = handlers[key];
+      return value === 'fail' ? { ok: false, json: () => Promise.resolve({}) } : { ok: true, json: () => Promise.resolve(value) };
+    });
+
+    it('looks up the workspace numbers once and searches all of them', async () => {
+      const fetchMock = route({
+        '/phone-numbers': { data: [{ id: 'PN1' }, { id: 'PN2' }] },
+        '/messages@PN1': { data: [{ id: 'm1', to: [], from: '+1', text: 'Older text', direction: 'outgoing', status: 'delivered', createdAt: '2026-11-01T10:00:00Z', userId: 'u' }] },
+        '/messages@PN2': { data: [{ id: 'm2', to: [], from: '+1', text: 'Newer text', direction: 'incoming', status: 'delivered', createdAt: '2026-11-02T10:00:00Z', userId: null }] },
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const service = new PhoneContextService('sk-test-key');
+      const result = await service.fetchContextResult('(555) 123-4567');
+      expect(result.status).toBe('ok');
+      const text = (result as { text: string }).text;
+      expect(text.indexOf('Older text')).toBeLessThan(text.indexOf('Newer text'));
+      const paths = fetchMock.mock.calls.map(([u]) => new URL(u as string).pathname);
+      expect(paths.filter((p) => p === '/v1/phone-numbers')).toHaveLength(1);
+      expect(fetchMock.mock.calls.some(([u]) => (u as string).includes('%2B15551234567'))).toBe(true);
+    });
+
+    it('reports a failed number lookup as a failed read, not an empty history', async () => {
+      const fetchMock = route({ '/phone-numbers': 'fail' });
+      vi.stubGlobal('fetch', fetchMock);
+      const service = new PhoneContextService('sk-test-key');
+      expect(await service.fetchContextResult('+15551234567')).toMatchObject({ status: 'failed', reason: expect.any(String) });
+      // A failed lookup is not cached: the next read asks Quo again.
+      expect(await service.fetchContextResult('+15551234567')).toMatchObject({ status: 'failed', reason: expect.any(String) });
+      const lookups = fetchMock.mock.calls.filter(([u]) => new URL(u as string).pathname === '/v1/phone-numbers');
+      expect(lookups).toHaveLength(2);
+    });
+  });
+
+  describe('toE164', () => {
+    it('turns Jobber-style US numbers into +1 numbers', () => {
+      expect(toE164('(773) 555-0100')).toBe('+17735550100');
+      expect(toE164('1-773-555-0100')).toBe('+17735550100');
+      expect(toE164('+44 20 7946 0958')).toBe('+442079460958');
+      expect(toE164('(773) 555-0100 x123')).toBe('+17735550100');
+      expect(toE164('773-555-0100 ext. 4')).toBe('+17735550100');
+      expect(toE164('n/a')).toBeNull();
+    });
+  });
+
+  describe('sendText', () => {
+    it('sends from the discovered number to the normalised customer number', async () => {
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve({ data: [{ id: 'PN1' }] }) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve({ data: { id: 'AC1' } }) });
+      vi.stubGlobal('fetch', fetchMock);
+      const result = await new PhoneContextService('sk-test-key').sendText('(773) 555-0100', 'Hi there');
+      expect(result).toEqual({ status: 'sent', id: 'AC1' });
+      const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit];
+      expect(url).toBe('https://api.openphone.com/v1/messages');
+      expect(init.method).toBe('POST');
+      expect(JSON.parse(String(init.body))).toEqual({ content: 'Hi there', from: 'PN1', to: ['+17735550100'] });
+      expect((init.headers as Record<string, string>).Authorization).toBe('sk-test-key');
+    });
+
+    it('reports a failed send and refuses without a key or number', async () => {
+      const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 400, json: () => Promise.resolve({}) });
+      vi.stubGlobal('fetch', fetchMock);
+      expect(await new PhoneContextService('sk-test-key', 'PN1').sendText('+17735550100', 'Hi')).toEqual({ status: 'failed', reason: 'Quo did not send the text (HTTP 400).' });
+      fetchMock.mockResolvedValue({ ok: false, status: 503, json: () => Promise.resolve({}) });
+      expect(await new PhoneContextService('sk-test-key', 'PN1').sendText('+17735550100', 'Hi')).toMatchObject({ status: 'failed', reason: expect.stringContaining('check Quo before sending again') });
+      fetchMock.mockClear();
+      // Refusals never reach Quo.
+      expect((await new PhoneContextService('').sendText('+17735550100', 'Hi')).status).toBe('failed');
+      expect((await new PhoneContextService('sk-test-key', 'PN1').sendText('n/a', 'Hi')).status).toBe('failed');
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('reports a failed number lookup as a failed read, not a missing number', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 500, json: () => Promise.resolve({}) }));
+      const result = await new PhoneContextService('sk-test-key').sendText('+17735550100', 'Hi');
+      expect(result).toMatchObject({ status: 'failed', reason: expect.stringContaining('Could not read') });
     });
   });
 });

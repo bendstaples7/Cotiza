@@ -1,11 +1,13 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import type { Bindings } from '../bindings.js';
-import type { User, ProductCatalogEntry, QuoteTemplate, JobberCustomerRequest, JobberReadMeta, SimilarQuote, StructuredRule, RuleCondition, RuleAction, TriggerMode, ActionItem, CreateManualRequestPayload, UpdateProductivityRatePayload, DepositSchedule, DraftEmailContextResponse } from 'shared';
+import type { User, ProductCatalogEntry, QuoteTemplate, QuoteDraft, JobberCustomerRequest, JobberReadMeta, SimilarQuote, StructuredRule, RuleCondition, RuleAction, TriggerMode, ActionItem, CreateManualRequestPayload, UpdateProductivityRatePayload, DepositSchedule, DraftEmailContextResponse } from 'shared';
 import { extractCustomerEmailFromRequestBody, splitEmailContextFromCustomerText, parseEmailMessages } from 'shared';
 import { sessionMiddleware } from '../middleware/session.js';
 import { PlatformError } from '../errors/index.js';
 import { JobberWebSession } from '../services/jobber-web-session.js';
 import { sanitizeLogText } from '../services/jobber-log-sanitize.mjs';
+import { loadOpenLeads, mergeQueueWithOpenLeads, OPEN_LEAD_DAYS } from '../services/open-leads.js';
+import { applyClosuresToOpenLeads } from '../services/lead-closures.js';
 import {
   QuoteEngine,
   JobberIntegration,
@@ -331,13 +333,39 @@ app.get('/manual-requests', async (c) => {
 
   const includeDeathclock = c.req.query('include_deathclock') === 'true';
   const sortBy = c.req.query('sort_by') as 'age_asc' | 'age_desc' | undefined;
+  // Opt-in: the Requests page also shows quote-created and closed leads under their tabs.
+  const includeClosed = c.req.query('include_closed') === 'true';
 
   if (sortBy && sortBy !== 'age_asc' && sortBy !== 'age_desc') {
     return c.json({ error: "sort_by must be 'age_asc' or 'age_desc'" }, 400);
   }
 
   const manualRequestService = new ManualRequestService(db);
-  let rows = await manualRequestService.list({ userId, sortBy, includeDeathclock });
+  const stored = await manualRequestService.list({ userId, sortBy: sortBy || 'age_asc', includeDeathclock });
+
+  // Jobber cards come from Jobber's own open leads (last 60 days, not converted or archived).
+  // Cotiza's stored rows alone cannot tell a lead quoted directly in Jobber from an open one.
+  let jobber: { status: 'live'; days: number; complete: boolean; closuresUnavailable?: boolean; postponedUnavailable?: boolean } | { status: 'unavailable'; days: number };
+  let rows: typeof stored;
+  try {
+    const { jobberIntegration } = await createJobberIntegration(db, c.env);
+    const loaded = await loadOpenLeads(jobberIntegration, OPEN_LEAD_DAYS, Date.now(), { includeConverted: includeClosed });
+    // Leads the team closed leave the queue; a postponed one comes back on its check-back date.
+    const applied = await applyClosuresToOpenLeads(db, jobberIntegration, loaded.open, Date.now(), {
+      keepClosed: includeClosed,
+      since: Date.now() - OPEN_LEAD_DAYS * 86400_000,
+    });
+    rows = mergeQueueWithOpenLeads(stored, applied.open, sortBy || 'age_asc', userId, Date.now());
+    jobber = {
+      status: 'live', days: OPEN_LEAD_DAYS, complete: loaded.complete,
+      ...(applied.closuresUnavailable ? { closuresUnavailable: true } : {}),
+      ...(applied.postponedUnavailable ? { postponedUnavailable: true } : {}),
+    };
+  } catch (err) {
+    console.error(`[quotes] open leads unavailable: ${sanitizeQueueError(err)}`);
+    rows = stored.filter((row) => row.requestSource !== 'jobber');
+    jobber = { status: 'unavailable', days: OPEN_LEAD_DAYS };
+  }
 
   if (c.executionCtx?.waitUntil) {
     c.executionCtx.waitUntil((async () => {
@@ -358,11 +386,15 @@ app.get('/manual-requests', async (c) => {
       // value (SQL NOW() vs JS Date() — different moments of evaluation).
       deathclock: computeDeathclock(row.createdAt, row.quoteSentAt, row.ageSeconds),
     }));
-    return c.json({ requests: items });
+    return c.json({ requests: items, jobber });
   }
 
-  return c.json({ requests: rows });
+  return c.json({ requests: rows, jobber });
 });
+
+function sanitizeQueueError(err: unknown): string {
+  return sanitizeLogText(err instanceof Error ? err.message : String(err)).slice(0, 180);
+}
 
 /**
  * POST /manual-requests/enrich
@@ -745,17 +777,30 @@ async function fetchManualTemplates(db: D1Database, userId: string): Promise<Quo
  * POST /generate
  * Submit a customer request and generate a quote draft.
  */
-app.post('/generate', async (c) => {
+export interface GenerateQuoteBody {
+  customerText?: string;
+  mediaItemIds?: string[];
+  manualCatalog?: ProductCatalogEntry[];
+  manualTemplates?: QuoteTemplate[];
+  jobberRequestId?: string;
+  manualRequestId?: string;
+  /** Lead-only text (Assumed: lines + need-from-customer answers) appended to the request text. */
+  leadContextText?: string;
+  /** Lead-only mutation applied to the draft before it is saved. */
+  decorate?: (draft: QuoteDraft) => void;
+}
+
+/**
+ * The one generation path: request text -> saved draft.
+ * POST /generate and POST /api/leads/:requestId/draft both call this.
+ */
+export async function generateQuoteDraft(
+  // Only c.env and the user id are read below, so any route's context fits (Hono Context itself is invariant).
+  c: { env: Bindings; get(key: 'user'): { id: string } },
+  body: GenerateQuoteBody,
+): Promise<QuoteDraft> {
   const userId = c.get('user').id;
   const db = c.env.DB;
-  const body = await c.req.json() as {
-    customerText?: string;
-    mediaItemIds?: string[];
-    manualCatalog?: ProductCatalogEntry[];
-    manualTemplates?: QuoteTemplate[];
-    jobberRequestId?: string;
-    manualRequestId?: string;
-  };
 
   // Validate that the request has enough input to generate a quote.
   // Trim string inputs so whitespace-only values don't bypass validation.
@@ -997,6 +1042,10 @@ app.post('/generate', async (c) => {
     // Graceful degradation — email context failure must not block quote generation
   }
 
+  if (body.leadContextText?.trim()) {
+    body.customerText = [body.customerText ?? '', body.leadContextText].filter((t) => t.trim()).join('\n\n');
+  }
+
   const result = await quoteEngine.generateQuote(
     {
       customerText: body.customerText ?? '',
@@ -1046,8 +1095,14 @@ app.post('/generate', async (c) => {
     }
   }
 
+  body.decorate?.(result.draft);
   const saved = await quoteDraftService.save(result.draft);
-  return c.json(saved, 201);
+  return saved;
+}
+
+app.post('/generate', async (c) => {
+  const body = await c.req.json() as GenerateQuoteBody;
+  return c.json(await generateQuoteDraft(c, body), 201);
 });
 
 /**

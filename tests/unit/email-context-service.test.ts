@@ -346,4 +346,367 @@ describe('EmailContextService', () => {
       expect(oauthCalls.length).toBe(1);
     });
   });
+
+  describe('fetchInvoiceMessages', () => {
+    it('collects nested multipart text and attachment filenames and keeps the full body', async () => {
+      const tokenResponse = {
+        access_token: 'test-access-token',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      };
+      const longText = 'Amount due $216.20 on 2026-10-29\n' + 'x'.repeat(600) + 'END';
+      const listResponse = {
+        messages: [{ id: 'msg1', threadId: 'thread1' }, { id: 'msg2', threadId: 'thread2' }],
+        resultSizeEstimate: 2,
+      };
+      const nested = {
+        id: 'msg1',
+        threadId: 'thread1',
+        payload: {
+          mimeType: 'multipart/mixed',
+          headers: [
+            { name: 'From', value: '20four7VA <billing@20four7va.com>' },
+            { name: 'Subject', value: 'Invoice #5511-R-0024' },
+          ],
+          parts: [
+            {
+              mimeType: 'multipart/alternative',
+              parts: [
+                { mimeType: 'text/plain', body: { data: btoa(longText) } },
+                { mimeType: 'text/html', body: { data: btoa('<p>hi</p>') } },
+              ],
+            },
+            { mimeType: 'application/pdf', filename: 'top.pdf', body: { attachmentId: 'a1' } },
+            {
+              mimeType: 'multipart/mixed',
+              parts: [{ mimeType: 'application/pdf', filename: 'nested.pdf', body: { attachmentId: 'a2' } }],
+            },
+          ],
+        },
+        internalDate: '1781605800000',
+      };
+      const flat = {
+        id: 'msg2',
+        threadId: 'thread2',
+        payload: {
+          mimeType: 'text/plain',
+          headers: [
+            { name: 'From', value: '20four7VA <billing@20four7va.com>' },
+            { name: 'Subject', value: 'Invoice #5511-R-0025' },
+          ],
+          body: { data: btoa('Amount due $12.00 on 2026-01-02') },
+        },
+        internalDate: '1781605800001',
+      };
+
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(tokenResponse) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(listResponse) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve({ messages: [], resultSizeEstimate: 0 }) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(nested) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(flat) });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const service = new EmailContextService(
+        VALID_CREDENTIALS.clientId,
+        VALID_CREDENTIALS.clientSecret,
+        VALID_CREDENTIALS.refreshToken,
+      );
+      const messages = await service.fetchInvoiceMessages();
+
+      expect(messages).toHaveLength(2);
+      expect(messages[0].bodyText).toContain('END');
+      expect(messages[0].bodyText.length).toBeGreaterThan(500);
+      expect(messages[0].attachmentNames).toEqual(['top.pdf', 'nested.pdf']);
+      expect(messages[1].bodyText).toBe('Amount due $12.00 on 2026-01-02');
+    });
+
+    it('matches Square paid-invoice mail in the invoice query and keeps the snippet', async () => {
+      const tokenResponse = {
+        access_token: 'test-access-token',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      };
+      const listResponse = {
+        messages: [{ id: 'msg1', threadId: 'thread1' }],
+        resultSizeEstimate: 1,
+      };
+      const square = {
+        id: 'msg1',
+        threadId: 'thread1',
+        snippet: 'Charged to Visa 0391 on file on November 5, 2026',
+        payload: {
+          mimeType: 'text/plain',
+          headers: [
+            { name: 'From', value: '20four7VA <messenger@messaging.squareup.com>' },
+            { name: 'Subject', value: 'You paid an invoice! (#5511-R-0025)' },
+          ],
+          body: { data: btoa('You have paid invoice #5511-R-0025 from 20four7VA for $216.20.') },
+        },
+        internalDate: '1781605800000',
+      };
+
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(tokenResponse) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(listResponse) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve({ messages: [], resultSizeEstimate: 0 }) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(square) });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const service = new EmailContextService(
+        VALID_CREDENTIALS.clientId,
+        VALID_CREDENTIALS.clientSecret,
+        VALID_CREDENTIALS.refreshToken,
+      );
+      const messages = await service.fetchInvoiceMessages();
+
+      const listUrl = decodeURIComponent(fetchMock.mock.calls[1][0] as string);
+      expect(listUrl).toContain('messaging.squareup.com');
+      expect(listUrl).toContain('You paid an invoice');
+      expect(messages[0].bodyText).toBe('You have paid invoice #5511-R-0025 from 20four7VA for $216.20.');
+      expect(messages[0].snippet).toBe('Charged to Visa 0391 on file on November 5, 2026');
+    });
+
+    it('keeps the Square invoice link from the HTML part as receiptUrl', async () => {
+      const tokenResponse = {
+        access_token: 'test-access-token',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      };
+      const listResponse = {
+        messages: [{ id: 'msg1', threadId: 'thread1' }],
+        resultSizeEstimate: 1,
+      };
+      const link = 'https://a.squareupmessaging.com/CL0/https%3A%2F%2Fsquareup.com%2Finvoices%2F1/1';
+      const square = {
+        id: 'msg1',
+        threadId: 'thread1',
+        payload: {
+          mimeType: 'multipart/alternative',
+          headers: [
+            { name: 'From', value: '20four7VA <messenger@messaging.squareup.com>' },
+            { name: 'Subject', value: 'You paid an invoice! (#5511-R-0025)' },
+          ],
+          parts: [
+            { mimeType: 'text/plain', body: { data: btoa('You have paid invoice #5511-R-0025 from 20four7VA for $216.20.') } },
+            { mimeType: 'text/html', body: { data: btoa(`<a href="${link}">View invoice</a>`) } },
+          ],
+        },
+        internalDate: '1781605800000',
+      };
+
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(tokenResponse) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(listResponse) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve({ messages: [], resultSizeEstimate: 0 }) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(square) });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const service = new EmailContextService(
+        VALID_CREDENTIALS.clientId,
+        VALID_CREDENTIALS.clientSecret,
+        VALID_CREDENTIALS.refreshToken,
+      );
+      const messages = await service.fetchInvoiceMessages();
+
+      expect(messages[0].receiptUrl).toBe(link);
+    });
+
+    it('leaves receiptUrl null when the HTML carries two Square invoice links', async () => {
+      const tokenResponse = {
+        access_token: 'test-access-token',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      };
+      const listResponse = {
+        messages: [{ id: 'msg1', threadId: 'thread1' }],
+        resultSizeEstimate: 1,
+      };
+      const first = 'https://a.squareupmessaging.com/CL0/https%3A%2F%2Fsquareup.com%2Finvoices%2F1/1';
+      const second = 'https://a.squareupmessaging.com/CL0/https%3A%2F%2Fsquareup.com%2Finvoices%2F2/1';
+      const square = {
+        id: 'msg1',
+        threadId: 'thread1',
+        payload: {
+          mimeType: 'multipart/alternative',
+          headers: [
+            { name: 'From', value: '20four7VA <messenger@messaging.squareup.com>' },
+            { name: 'Subject', value: 'You paid an invoice! (#5511-R-0025)' },
+          ],
+          parts: [
+            { mimeType: 'text/html', body: { data: btoa(`<a href="${first}">One</a><a href="${second}">Two</a>`) } },
+          ],
+        },
+        internalDate: '1781605800000',
+      };
+
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(tokenResponse) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(listResponse) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve({ messages: [], resultSizeEstimate: 0 }) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(square) });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const service = new EmailContextService(
+        VALID_CREDENTIALS.clientId,
+        VALID_CREDENTIALS.clientSecret,
+        VALID_CREDENTIALS.refreshToken,
+      );
+      const messages = await service.fetchInvoiceMessages();
+
+      expect(messages[0].receiptUrl).toBeNull();
+    });
+
+    it('caps a huge HTML part before pulling the receipt link', async () => {
+      const tokenResponse = {
+        access_token: 'test-access-token',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      };
+      const listResponse = {
+        messages: [{ id: 'msg1', threadId: 'thread1' }],
+        resultSizeEstimate: 1,
+      };
+      const link = 'https://a.squareupmessaging.com/CL0/https%3A%2F%2Fsquareup.com%2Finvoices%2F1/1';
+      const square = {
+        id: 'msg1',
+        threadId: 'thread1',
+        payload: {
+          mimeType: 'multipart/alternative',
+          headers: [
+            { name: 'From', value: '20four7VA <messenger@messaging.squareup.com>' },
+            { name: 'Subject', value: 'You paid an invoice! (#5511-R-0025)' },
+          ],
+          parts: [
+            { mimeType: 'text/html', body: { data: btoa(`<a href="${link}">View invoice</a>` + 'x'.repeat(200_000)) } },
+          ],
+        },
+        internalDate: '1781605800000',
+      };
+
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(tokenResponse) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(listResponse) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve({ messages: [], resultSizeEstimate: 0 }) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(square) });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const service = new EmailContextService(
+        VALID_CREDENTIALS.clientId,
+        VALID_CREDENTIALS.clientSecret,
+        VALID_CREDENTIALS.refreshToken,
+      );
+      const messages = await service.fetchInvoiceMessages();
+
+      expect(messages[0].receiptUrl).toBe(link);
+    });
+
+    it('ignores a help link beside the Square invoice CTA', async () => {
+      const tokenResponse = {
+        access_token: 'test-access-token',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      };
+      const listResponse = {
+        messages: [{ id: 'msg1', threadId: 'thread1' }],
+        resultSizeEstimate: 1,
+      };
+      const link = 'https://squareup.com/invoices/1';
+      const square = {
+        id: 'msg1',
+        threadId: 'thread1',
+        payload: {
+          mimeType: 'multipart/alternative',
+          headers: [
+            { name: 'From', value: '20four7VA <messenger@messaging.squareup.com>' },
+            { name: 'Subject', value: 'You paid an invoice! (#5511-R-0025)' },
+          ],
+          parts: [
+            { mimeType: 'text/html', body: { data: btoa(`<a href="${link}">View invoice</a><a href="https://squareup.com/help/receipt">Help</a>`) } },
+          ],
+        },
+        internalDate: '1781605800000',
+      };
+
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(tokenResponse) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(listResponse) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve({ messages: [], resultSizeEstimate: 0 }) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(square) });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const service = new EmailContextService(
+        VALID_CREDENTIALS.clientId,
+        VALID_CREDENTIALS.clientSecret,
+        VALID_CREDENTIALS.refreshToken,
+      );
+      const messages = await service.fetchInvoiceMessages();
+
+      expect(messages[0].receiptUrl).toBe(link);
+    });
+
+    it('caps a very large invoice body so one email cannot exhaust memory', async () => {
+      const tokenResponse = {
+        access_token: 'test-access-token',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      };
+      const hugeText = 'Total: $1,234.56\n' + 'x'.repeat(200_000);
+      const listResponse = {
+        messages: [{ id: 'msg1', threadId: 'thread1' }],
+        resultSizeEstimate: 1,
+      };
+      const huge = {
+        id: 'msg1',
+        threadId: 'thread1',
+        payload: {
+          mimeType: 'text/plain',
+          headers: [
+            { name: 'From', value: 'billing@20four7va.com' },
+            { name: 'Subject', value: 'Invoice #5511-R-0026' },
+          ],
+          body: { data: btoa(hugeText) },
+        },
+        internalDate: '1781605800002',
+      };
+
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(tokenResponse) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(listResponse) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve({ messages: [], resultSizeEstimate: 0 }) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(huge) });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const service = new EmailContextService(
+        VALID_CREDENTIALS.clientId,
+        VALID_CREDENTIALS.clientSecret,
+        VALID_CREDENTIALS.refreshToken,
+      );
+      const messages = await service.fetchInvoiceMessages();
+
+      expect(messages).toHaveLength(1);
+      expect(messages[0].bodyText.length).toBe(50000);
+      expect(messages[0].bodyText).toContain('Total: $1,234.56');
+    });
+  });
+
+  describe('addLabel', () => {
+    it('reports Gmail 500 when the label create fails', async () => {
+      const tokenResponse = { access_token: 'test-access-token', expires_in: 3600, token_type: 'Bearer' };
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(tokenResponse) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve({ labels: [] }) })
+        .mockResolvedValueOnce({ ok: false, status: 500, json: () => Promise.resolve({}) });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const service = new EmailContextService(
+        VALID_CREDENTIALS.clientId,
+        VALID_CREDENTIALS.clientSecret,
+        VALID_CREDENTIALS.refreshToken,
+      );
+      const result = await service.addLabel('m1', 'Cotiza/Logged');
+
+      expect(result).toEqual({ ok: false, reason: 'Gmail 500' });
+    });
+  });
 });

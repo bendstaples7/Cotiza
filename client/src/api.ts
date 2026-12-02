@@ -775,14 +775,22 @@ export async function fetchManualRequest(id: string): Promise<ManualRequest> {
   return handleResponse(res);
 }
 
-export async function fetchManualRequests(sortBy?: 'age_asc' | 'age_desc'): Promise<ManualRequestWithDeathclock[]> {
+/** Whether the queue's Jobber cards came from Jobber's live open leads. */
+export type JobberQueueStatus =
+  | { status: 'live'; days: number; complete: boolean; closuresUnavailable?: boolean; postponedUnavailable?: boolean }
+  | { status: 'unavailable'; days: number };
+
+/** The request queue: manual requests plus Jobber's open leads, with whether Jobber could be read. */
+export async function fetchRequestQueue(sortBy?: 'age_asc' | 'age_desc'): Promise<{ requests: ManualRequestWithDeathclock[]; jobber: JobberQueueStatus }> {
   const params = new URLSearchParams({ include_deathclock: 'true' });
   if (sortBy) params.set('sort_by', sortBy);
+  // The Requests page renders all four tabs, including Quote created and Closed, so it asks for
+  // converted and Cotiza-closed leads too. No other caller uses this helper.
+  params.set('include_closed', 'true');
   const res = await fetch(API_BASE + '/api/quotes/manual-requests?' + params.toString(), {
     headers: { ...authHeaders() },
   });
-  const data = await handleResponse<{ requests: ManualRequestWithDeathclock[] }>(res);
-  return data.requests;
+  return handleResponse<{ requests: ManualRequestWithDeathclock[]; jobber: JobberQueueStatus }>(res);
 }
 
 export interface EnrichedManualRequestFields {
@@ -1309,4 +1317,350 @@ export async function fetchRequestJobberQuotes(
   });
   const data = await handleResponse<{ quotesByRequest: Record<string, Array<{ quoteNumber: string; quoteStatus: string }>> }>(res);
   return data.quotesByRequest;
+}
+
+// ── Lead hub ──
+
+export type LeadInfoStatus = 'open' | 'asked' | 'answered' | 'dropped';
+
+export interface LeadInfoItem {
+  id: string;
+  requestId: string;
+  question: string;
+  status: LeadInfoStatus;
+  answer: string | null;
+  required: boolean;
+  createdAt: string;
+  updatedAt: string;
+  createdVia: 'app' | 'assistant';
+  updatedVia: 'app' | 'assistant';
+}
+
+export interface LeadInfoSummary {
+  total: number;
+  open: number;
+  asked: number;
+  answered: number;
+  readyToQuote: boolean;
+}
+
+type Avail<T> = { availability: 'present'; value: T } | { availability: 'unavailable' | 'withheld'; reason?: string };
+type ContextBlock = { status: 'ok'; text: string } | { status: 'not_connected' | 'no_address' | 'no_number' } | { status: 'failed'; reason?: string };
+
+export interface LeadBundle {
+  requestId: string;
+  request: {
+    outcome: string;
+    request?: {
+      title: Avail<string>;
+      status: Avail<string>;
+      clientName: Avail<string>;
+      jobberWebUri: Avail<string>;
+      createdAt: Avail<string>;
+      requestBody: Avail<string> & { truncated?: boolean };
+      notes: Array<{ message: string; createdAt?: string; createdBy?: string; truncated?: boolean }>;
+      attachments: Array<{ fileName: Avail<string>; contentType: Avail<string> }>;
+    } | null;
+  };
+  quotes: {
+    jobberQuotes?: { outcome: string; items?: Array<{ id: string; quoteNumber: Avail<string>; title: Avail<string>; status: Avail<string>; jobberWebUri: Avail<string> }> };
+  };
+  contact: { email: string | null; phone: string | null };
+  email: ContextBlock;
+  phone: ContextBlock;
+  infoNeeded: { items: LeadInfoItem[]; summary: LeadInfoSummary };
+  contactStatus: LeadContactStatus;
+  workflow?: LeadWorkflow | null;
+  loggedContacts: LoggedLeadContact[];
+  outreachSteps: Array<{ step: string; contactedAt: string }>;
+  /** Cotiza actions whose note did not reach the Jobber request yet. */
+  unsentJobberNotes?: JobberNoteStatus[];
+  /** True when Cotiza could not check for unsent Jobber notes (not the same as none). */
+  unsentJobberNotesUnavailable?: boolean;
+  /** Trello: whether Cotiza can move cards, and the cards it moved for this lead (null when unreadable). */
+  trello?: { configured: boolean; moved: Array<{ name: string; url: string }> | null };
+}
+
+/** The Jobber note Cotiza adds for an action. "failed" means the action is saved in Cotiza but Jobber didn't get the note. */
+export interface JobberNoteStatus {
+  id: string;
+  status: 'pending' | 'posting' | 'posted' | 'failed';
+  error: string | null;
+  message: string | null;
+  /** False when Cotiza could not record the note at all, so there is nothing to retry. */
+  retryable?: boolean;
+}
+
+/** Shows a warning toast when an action saved in Cotiza but its Jobber note did not go through. */
+export function warnIfJobberNoteFailed(note: JobberNoteStatus | null | undefined): void {
+  if (!note || note.status !== 'failed') return;
+  globalErrorListener?.({
+    severity: 'warning',
+    component: 'LeadHub',
+    operation: 'jobber_note',
+    message: note.retryable === false
+      ? `Saved in Cotiza; couldn\u2019t add the Jobber note. ${note.error ?? 'Add it in Jobber by hand.'}`
+      : 'Saved in Cotiza; couldn\u2019t add the Jobber note. Open the lead and press Retry.',
+    actions: [],
+  });
+}
+
+/** Tries again to add a Cotiza note to the Jobber request. */
+export async function retryJobberNote(noteId: string): Promise<{ jobberNote: JobberNoteStatus }> {
+  const res = await fetch(API_BASE + '/api/leads/jobber-notes/' + encodeURIComponent(noteId) + '/retry', {
+    method: 'POST',
+    headers: { ...authHeaders() },
+  });
+  return handleResponse(res);
+}
+
+export type LeadContactChannel = 'call' | 'text' | 'email' | 'in_person' | 'other';
+export type LeadContactSource = 'quo' | 'gmail' | 'jobber' | 'cotiza';
+
+export interface LeadContactEvent {
+  at: string;
+  channel: LeadContactChannel | 'note' | 'request';
+  direction: 'outgoing' | 'incoming';
+  source: LeadContactSource;
+  label: string;
+  note?: string | null;
+}
+
+export interface LeadContactStatus {
+  last: LeadContactEvent | null;
+  next: { on: string; source: 'set' | 'suggested'; overdue: boolean; dueToday: boolean; reason: string };
+  unavailable: LeadContactSource[];
+  notConnected: LeadContactSource[];
+  recent: LeadContactEvent[];
+  /** What to do next (handbook cadence). null when it can't be worked out (e.g. quotes unreadable). */
+  workflow?: LeadWorkflow | null;
+  /** The checklist texts behind the row's one message (open/asked questions and "Assumed:" lines). */
+  checklist?: { openQuestions: string[]; assumedLines: string[] };
+}
+
+export type LeadBucket = 'do_now' | 'waiting' | 'review' | 'closed';
+export type LeadActionKind = 'intro_text' | 'reply' | 'ask_info' | 'quote_update' | 'draft_quote' | 'ben_edits' | 'wait_review' | 'send_quote' | 'quote_follow_up' | 'follow_up' | 'check_back' | 'review' | 'lost_in_trello' | 'none';
+
+/** What Cotiza did with the lead's Trello card(s) on close, postpone or reopen. */
+export interface TrelloResult {
+  status: 'not_configured' | 'moved' | 'commented' | 'already' | 'none_found' | 'ambiguous' | 'partial' | 'failed';
+  message: string;
+  cards: Array<{ name: string; url: string; done: boolean; error?: string }>;
+}
+export type LeadProgress = 'lead_in' | 'getting_info' | 'ready_to_quote' | 'quote_drafted' | 'ben_review' | 'ready_to_send' | 'quote_sent';
+export type LeadPipeline = 'need_info' | 'ready_to_quote' | 'quote_created' | 'closed';
+
+/** Ben's review of a quote, as its newest ledger record carries it (worker: lead-quote-stage.ts). */
+export interface LeadReviewDetail {
+  at: string;
+  decision: 'approved' | 'changes_requested' | 'unclear';
+  summary?: string;
+  requestedEdits?: string[];
+  artifactUrl?: string | null;
+}
+
+/** Where a drafted quote is, so the team knows whose move it is (worker: lead-quote-stage.ts). */
+export interface LeadQuoteStage {
+  kind: 'none' | 'drafting' | 'changes' | 'ben_review' | 'ready_to_send' | 'sent' | 'unknown';
+  quote: { id: string; number: string | null; webUri: string | null } | null;
+  label: string;
+  why: string;
+  /** Ben's newest review of this quote, when the ledger has one. */
+  review?: LeadReviewDetail | null;
+}
+
+/** The team sent a draft quote to Ben for review. */
+export async function requestQuoteReview(requestId: string, quoteId: string): Promise<{ requestedAt: string; quoteStage: LeadQuoteStage; jobberNote?: JobberNoteStatus | null }> {
+  const res = await fetch(API_BASE + '/api/leads/' + encodeURIComponent(requestId) + '/quotes/' + encodeURIComponent(quoteId) + '/review-request', {
+    method: 'POST',
+    headers: { ...authHeaders() },
+  });
+  return handleResponseWithToast(res);
+}
+
+/** Create the Cotiza draft quote for a lead (idempotent; returns the existing one). */
+export async function createLeadDraft(requestId: string): Promise<{ draftId: string }> {
+  const res = await fetch(API_BASE + '/api/leads/' + encodeURIComponent(requestId) + '/draft', {
+    method: 'POST',
+    headers: { ...authHeaders() },
+  });
+  return handleResponseWithToast(res);
+}
+
+/** The Cotiza draft already stored for this lead, or null. */
+export async function fetchLeadDraft(requestId: string): Promise<{ draftId: string | null }> {
+  const res = await fetch(API_BASE + '/api/leads/' + encodeURIComponent(requestId) + '/draft', { headers: { ...authHeaders() } });
+  return handleResponse(res);
+}
+
+/** A lead's place in the handbook follow-up cadence and the one next action (worker: lead-workflow.ts). */
+export type LeadWorkflowAction = { kind: LeadActionKind; label: string; why: string; step: string; channel: 'text' | 'call' | 'email' | 'other' };
+
+export interface LeadWorkflow {
+  bucket: LeadBucket;
+  step: 1 | 2 | 3 | 4 | 5 | 'replied';
+  stage: string;
+  next: { on: string; source: 'set' | 'suggested'; overdue: boolean; dueToday: boolean; daysOverdue: number };
+  action: LeadWorkflowAction;
+  /** A smaller extra action under the main one (the handbook "quote in progress" update, or a reply). */
+  secondary?: LeadWorkflowAction | null;
+  progress: LeadProgress;
+  /** One status per lead (worker leadPipeline). Optional until every worker serving the page has it. */
+  pipeline?: LeadPipeline;
+  ageDays: number | null;
+  likelySpam: boolean;
+  notALead: boolean;
+  plan: Array<{ label: string; detail: string; state: 'done' | 'missed' | 'due' | 'upcoming' }>;
+  /** Where the quote is once one is drafted; null before that. */
+  quoteStage?: LeadQuoteStage | null;
+  /** The team closed this lead; null while open. */
+  closed?: LeadClosure | null;
+  /** The lead's Trello card is in Bid Lost while the lead is still open: it sits in Review. */
+  lostInTrello?: boolean;
+}
+
+export type LeadCloseReason = 'went_elsewhere' | 'too_small' | 'no_response' | 'postponed' | 'other';
+export const LEAD_CLOSE_REASONS: Array<{ value: LeadCloseReason; label: string }> = [
+  { value: 'went_elsewhere', label: 'Went with someone else' },
+  { value: 'too_small', label: 'Too small or not our work' },
+  { value: 'no_response', label: 'No response' },
+  { value: 'postponed', label: 'Postponed' },
+  { value: 'other', label: 'Other' },
+];
+
+export interface LeadClosure {
+  reason: LeadCloseReason;
+  label: string;
+  note: string | null;
+  checkBackOn: string | null;
+  closedAt: string;
+  jobberArchived: boolean;
+}
+
+export interface JobberArchiveOutcome { status: 'archived' | 'unarchived' | 'not_offered' | 'failed' | 'skipped'; message?: string }
+
+/** Closes a lead with a reason. Postponed leads take a check-back date (default 3 months). */
+export async function closeLead(requestId: string, input: { reason: LeadCloseReason; note?: string; checkBackOn?: string }): Promise<{
+  closure: LeadClosure; alreadyClosed?: boolean; jobberNote: JobberNoteStatus | null; jobberArchive: JobberArchiveOutcome; trello?: TrelloResult | null; trelloReminder: boolean;
+}> {
+  const res = await fetch(API_BASE + '/api/leads/' + encodeURIComponent(requestId) + '/close', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(input),
+  });
+  return handleResponseWithToast(res);
+}
+
+export async function reopenLead(requestId: string): Promise<{ reopened: boolean; jobberNote: JobberNoteStatus | null; jobberArchive: JobberArchiveOutcome | null; trello?: TrelloResult | null; trelloReminder?: boolean }> {
+  const res = await fetch(API_BASE + '/api/leads/' + encodeURIComponent(requestId) + '/reopen', {
+    method: 'POST',
+    headers: { ...authHeaders() },
+  });
+  return handleResponseWithToast(res);
+}
+
+/** Retry the Trello side of a close: move the lead's card to Bid Lost (safe to repeat). */
+export async function syncLeadTrello(requestId: string): Promise<{ trello: TrelloResult; trelloReminder: boolean }> {
+  const res = await fetch(API_BASE + '/api/leads/' + encodeURIComponent(requestId) + '/trello-sync', {
+    method: 'POST',
+    headers: { ...authHeaders() },
+  });
+  return handleResponseWithToast(res);
+}
+
+export interface LoggedLeadContact {
+  id: string;
+  requestId: string;
+  channel: LeadContactChannel;
+  direction: 'outgoing' | 'incoming';
+  note: string | null;
+  step: string | null;
+  contactedAt: string;
+  createdAt: string;
+}
+
+/** Last and next contact for queue cards. A lead whose status could not be worked out maps to null. */
+export async function fetchLeadContactStatuses(requestIds: string[]): Promise<{ statuses: Record<string, LeadContactStatus | null> }> {
+  if (!requestIds.length) return { statuses: {} };
+  const res = await fetch(API_BASE + '/api/leads/contact-status?ids=' + requestIds.map(encodeURIComponent).join(','), { headers: { ...authHeaders() } });
+  return handleResponse(res);
+}
+
+export async function logLeadContact(
+  requestId: string,
+  contact: { channel: LeadContactChannel; direction?: 'outgoing' | 'incoming'; note?: string; step?: string },
+): Promise<{ contact: LoggedLeadContact; jobberNote?: JobberNoteStatus | null }> {
+  const res = await fetch(API_BASE + '/api/leads/' + encodeURIComponent(requestId) + '/contacts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(contact),
+  });
+  return handleResponseWithToast(res);
+}
+
+export async function setLeadNextContact(requestId: string, nextContactOn: string | null): Promise<{ nextContactOn: string | null }> {
+  const res = await fetch(API_BASE + '/api/leads/' + encodeURIComponent(requestId) + '/next-contact', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ nextContactOn }),
+  });
+  return handleResponseWithToast(res);
+}
+
+/** Marks a lead as not a real lead (true), or clears the mark (false). */
+export async function setLeadNotALead(requestId: string, notALead: boolean): Promise<{ notALead: boolean; jobberNote?: JobberNoteStatus | null }> {
+  const res = await fetch(API_BASE + '/api/leads/' + encodeURIComponent(requestId) + '/not-a-lead', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ notALead }),
+  });
+  return handleResponseWithToast(res);
+}
+
+/** Sends one text through Quo after the team confirmed it. The server takes the number from Jobber. */
+export async function sendLeadText(requestId: string, text: string, step?: string): Promise<
+  { sent: true; logged: true; contact: LoggedLeadContact; jobberNote?: JobberNoteStatus | null } | { sent: true; logged: false; warning: string }
+> {
+  const res = await fetch(API_BASE + '/api/leads/' + encodeURIComponent(requestId) + '/send-text', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ text, step }),
+  });
+  return handleResponseWithToast(res);
+}
+
+export async function fetchLead(requestId: string): Promise<LeadBundle> {
+  const res = await fetch(API_BASE + '/api/leads/' + encodeURIComponent(requestId), { headers: { ...authHeaders() } });
+  return handleResponse(res);
+}
+
+/** A request photo as an object URL (photos need the session header, so <img src> can't fetch them directly). */
+export async function fetchLeadPhotoUrl(requestId: string, index: number): Promise<string> {
+  const res = await fetch(API_BASE + '/api/leads/' + encodeURIComponent(requestId) + '/photos/' + index, { headers: { ...authHeaders() } });
+  if (!res.ok) throw await parseErrorBody(res);
+  return URL.createObjectURL(await res.blob());
+}
+
+export async function fetchLeadSummaries(requestIds: string[]): Promise<{ summaries: Record<string, LeadInfoSummary> }> {
+  if (!requestIds.length) return { summaries: {} };
+  const res = await fetch(API_BASE + '/api/leads/summaries?ids=' + requestIds.map(encodeURIComponent).join(','), { headers: { ...authHeaders() } });
+  return handleResponse(res);
+}
+
+export async function addLeadInfo(requestId: string, question: string, required = true): Promise<{ item: LeadInfoItem }> {
+  const res = await fetch(API_BASE + '/api/leads/' + encodeURIComponent(requestId) + '/info', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ question, required }),
+  });
+  return handleResponseWithToast(res);
+}
+
+export async function updateLeadInfo(itemId: string, changes: { status?: LeadInfoStatus; answer?: string | null; question?: string }): Promise<{ item: LeadInfoItem }> {
+  const res = await fetch(API_BASE + '/api/leads/info/' + encodeURIComponent(itemId), {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(changes),
+  });
+  return handleResponseWithToast(res);
 }

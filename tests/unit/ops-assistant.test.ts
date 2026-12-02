@@ -1,11 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
 import { CallBudget, pkceS256, redirectUriAllowed, sha256Hex, D1AssistantDirectory, oauthAuthorizationServerMetadata } from '../../worker/src/services/assistant-access.js';
 import { classifyJobberReadError } from '../../worker/src/services/jobber-read.js';
-import { ASSISTANT_QUERIES, OpsAssistantRead, SEARCH_LIMITATIONS } from '../../worker/src/services/ops-assistant-read.js';
+import { ASSISTANT_QUERIES, EXPENSE_WRITE_TOOLS, OpsAssistantRead, SEARCH_LIMITATIONS, callExpenseWriteTool } from '../../worker/src/services/ops-assistant-read.js';
+import { REVIEW_WRITE_TOOLS } from '../../worker/src/services/review-feedback.js';
+import { LEAD_WRITE_TOOLS } from '../../worker/src/services/lead-info-tools.js';
+import { QUOTE_WRITE_TOOLS as QUOTE_LINE_TOOLS } from '../../worker/src/services/jobber-quote-edits.js';
+import { QUOTE_MESSAGE_TOOL } from '../../worker/src/services/jobber-quote-message.js';
+import { QUOTE_CREATE_TOOL } from '../../worker/src/services/jobber-quote-create.js';
+import { EXPENSE_CREATE_TOOL } from '../../worker/src/services/jobber-expense-create.js';
 import { handleMcpPost, readMcpJsonBody } from '../../worker/src/routes/ops-assistant.js';
 import { createOpsAssistantApp } from '../../worker/src/routes/ops-assistant.js';
 import { createMockD1, configurePrepareResults } from './helpers/mock-d1.js';
+import { createMockR2 } from './helpers/mock-r2.js';
 import type { AssistantDirectory, AssistantPrincipal } from '../../worker/src/services/assistant-access.js';
+
+const QUOTE_WRITE_TOOLS = [...QUOTE_LINE_TOOLS, QUOTE_MESSAGE_TOOL, QUOTE_CREATE_TOOL];
 
 const RESOURCE = 'http://127.0.0.1:8787/mcp';
 const principal: AssistantPrincipal = {
@@ -107,13 +116,16 @@ describe('assistant auth', () => {
     expect(redirectUriAllowed('https://chatgpt.com/connector_platform_oauth_redirect')).toBe(true);
     expect(redirectUriAllowed('https://chatgpt.com/connector/oauth/abc')).toBe(true);
     expect(redirectUriAllowed('http://127.0.0.1:8787/oauth/exercise-callback')).toBe(true);
+    expect(redirectUriAllowed('https://claude.ai/api/mcp/auth_callback')).toBe(true);
+    expect(redirectUriAllowed('https://claude.com/api/mcp/auth_callback')).toBe(true);
+    expect(redirectUriAllowed('https://claude.ai/api/mcp/auth_callback/extra')).toBe(false);
     expect(redirectUriAllowed('https://evil.example/callback')).toBe(false);
   });
 
-  it('publishes OAuth metadata with PKCE S256 and the read scope', () => {
+  it('publishes OAuth metadata with PKCE S256 and the read, review-write and finance-read scopes', () => {
     const metadata = oauthAuthorizationServerMetadata('http://127.0.0.1:8787');
     expect(metadata.code_challenge_methods_supported).toEqual(['S256']);
-    expect(metadata.scopes_supported).toEqual(['ops:read']);
+    expect(metadata.scopes_supported).toEqual(['ops:read', 'review:write', 'finance:read', 'quote:write', 'expense:write', 'lead:write', 'expense:create']);
     expect(metadata.token_endpoint_auth_methods_supported).toEqual(['none']);
   });
 
@@ -136,7 +148,7 @@ describe('ops assistant tools', () => {
     expect(response.headers.get('Content-Type')).toContain('text/event-stream');
     const body = await mcpJson(response);
     const names = body.result!.tools!.map((tool) => tool.name);
-    expect(names).toEqual(['inspect_reporting_capabilities', 'inspect_expense_capabilities', 'read_request_photo', 'find_requests', 'read_request', 'find_quotes', 'read_quote', 'list_request_quotes']);
+    expect(names).toEqual(['connector_status', 'inspect_reporting_capabilities', 'inspect_expense_capabilities', 'read_request_photo', 'find_requests', 'read_request', 'find_quotes', 'read_quote', 'list_request_quotes', 'find_jobs', 'read_job', 'read_client_history', 'find_products', 'read_review_feedback', 'list_open_leads', 'read_lead_info', 'read_skill']);
     const described = body.result!.tools!.filter((tool) => tool.name !== 'inspect_expense_capabilities').map((tool) => `${tool.name} ${tool.description}`).join('\n').toLowerCase();
     expect(described).not.toMatch(/\b(create|delete|mutation|graphql)\b/);
     for (const query of Object.values(ASSISTANT_QUERIES)) {
@@ -330,6 +342,75 @@ describe('ops assistant tools', () => {
   });
 });
 
+describe('connector_status tool', () => {
+  const readOnly: AssistantPrincipal = { ...principal };
+  const reviewWriter: AssistantPrincipal = { ...principal, scope: 'ops:read review:write' };
+
+  it('lists the missing write tools and the consent box to tick for a read-only connection', async () => {
+    const graphqlRequest = vi.fn();
+    const response = await handleMcpPost(mcp('tools/call', { name: 'connector_status', arguments: {} }), {
+      directory: fakeDirectory(readOnly),
+      read: new OpsAssistantRead({ graphqlRequest }, createMockD1() as never),
+      db: createMockD1() as never,
+      budget: new CallBudget(),
+    });
+    const payload = await toolText(response);
+    expect(payload.outcome).toBe('ok');
+    expect(payload.scopes).toEqual(['ops:read']);
+    expect(payload.enabledWriteTools).toEqual([]);
+    expect(graphqlRequest).not.toHaveBeenCalled();
+    const missing = payload.missing as Array<{ tool: string; tick: string }>;
+    const unknown = (payload.unknown ?? []) as Array<{ tool: string; reason: string }>;
+    expect(unknown).toEqual([]);
+    const families: Array<{ tools: ReadonlyArray<{ name: string }>; tick: string }> = [
+      { tools: REVIEW_WRITE_TOOLS, tick: 'Also allow recording quote-review feedback' },
+      { tools: LEAD_WRITE_TOOLS, tick: 'Also allow updating lead questions' },
+      { tools: QUOTE_WRITE_TOOLS, tick: 'Also allow creating draft quotes and applying approved edits to them (office account only)' },
+      { tools: EXPENSE_WRITE_TOOLS, tick: 'Also allow attaching invoice PDFs to Jobber expenses (office account only)' },
+      { tools: [EXPENSE_CREATE_TOOL], tick: 'Also allow logging paid vendor invoices as Jobber expenses (office account only)' },
+    ];
+    const tickByTool = new Map(missing.map((m) => [m.tool, m.tick]));
+    for (const family of families) {
+      for (const tool of family.tools) expect(tickByTool.get(tool.name)).toBe(family.tick);
+    }
+    const allWriteTools = families.flatMap((family) => family.tools.map((tool) => tool.name)).sort();
+    expect([
+      ...(payload.enabledWriteTools as string[]),
+      ...missing.map((m) => m.tool),
+      ...unknown.map((u) => u.tool),
+    ].sort()).toEqual(allWriteTools);
+  });
+
+  it('reports the review write tools as enabled once review:write is granted', async () => {
+    const graphqlRequest = vi.fn();
+    const response = await handleMcpPost(mcp('tools/call', { name: 'connector_status', arguments: {} }), {
+      directory: fakeDirectory(reviewWriter),
+      read: new OpsAssistantRead({ graphqlRequest }, createMockD1() as never),
+      db: createMockD1() as never,
+      budget: new CallBudget(),
+    });
+    const payload = await toolText(response);
+    expect(payload.enabledWriteTools).toContain('record_review_feedback');
+    expect(payload.enabledWriteTools).toContain('record_quote_review');
+    expect((payload.missing as Array<{ tool: string }>)
+      .some((m) => m.tool === 'record_review_feedback' || m.tool === 'record_quote_review')).toBe(false);
+    expect(graphqlRequest).not.toHaveBeenCalled();
+  });
+
+  it('is listed for both a read-only and a review-write connection', async () => {
+    for (const p of [readOnly, reviewWriter]) {
+      const response = await handleMcpPost(mcp('tools/list'), {
+        directory: fakeDirectory(p),
+        read: new OpsAssistantRead({ graphqlRequest: vi.fn() }, createMockD1() as never),
+        db: createMockD1() as never,
+        budget: new CallBudget(),
+      });
+      const body = await mcpJson(response);
+      expect(body.result!.tools!.some((tool) => tool.name === 'connector_status')).toBe(true);
+    }
+  });
+});
+
 class MemoryDirectory implements AssistantDirectory {
   tokens = new Map<string, { id: string; userId: string; clientId: string; resource: string; kind: 'access' | 'refresh'; revoked: boolean }>();
   codes = new Map<string, { record: import('../../worker/src/services/assistant-access.js').AuthCodeRecord; used: boolean }>();
@@ -502,6 +583,45 @@ describe('oauth email step', () => {
   });
 });
 
+describe('oauth consent defaults', () => {
+  async function signIn(email: string) {
+    const db = createMockD1();
+    configurePrepareResults(db, [
+      { run: {} },
+      { first: { id: 'user-a', email, name: 'x', created_at: '2026-01-01T00:00:00Z', last_active_at: '2026-01-01T00:00:00Z' } },
+      { run: {} }, { run: {} }, { run: {} },
+    ]);
+    const txs = new Map<string, string>();
+    let scope: string | null = null;
+    const tx = JSON.stringify({ clientId: 'cotiza-ops-local', redirectUri: 'http://127.0.0.1:8787/oauth/exercise-callback', codeChallenge: 'challenge', state: 'exercise', resource: 'http://127.0.0.1:8787/mcp', offerReviewWrite: true, offerFinanceRead: true, offerQuoteWrite: true, offerLeadWrite: true, offerExpenseWrite: true, offerExpenseCreate: true });
+    const directory: AssistantDirectory = { ...fakeDirectory(null), loadTx: async (id) => txs.get(id) ?? tx, saveTx: async (id, payload) => { txs.set(id, payload); }, saveCode: async (record) => { scope = record.scope; } };
+    const app = createOpsAssistantApp(() => directory);
+    const env = { DB: db } as never;
+    const post = (body: URLSearchParams) => app.request('http://127.0.0.1:8787/oauth/authorize', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString() }, env);
+    const html = await (await post(new URLSearchParams({ tx: 'tx-1', email }))).text();
+    const ticked = [...html.matchAll(/name="([a-z_]+)" value="yes" checked/g)].map((m) => m[1]);
+    const form = new URLSearchParams({ tx: 'tx-1', decision: 'allow' });
+    for (const name of ticked) form.set(name, 'yes');
+    expect((await post(form)).status).toBe(302);
+    const listed = await handleMcpPost(mcp('tools/list'), { directory: fakeDirectory({ ...principal, scope: scope! }), read: new OpsAssistantRead({ graphqlRequest: vi.fn() }, createMockD1() as never), db: createMockD1() as never, budget: new CallBudget() });
+    return { ticked, names: (await mcpJson(listed)).result!.tools!.map((t) => t.name) };
+  }
+
+  it('starts every offered box ticked for the office account', async () => {
+    const { ticked, names } = await signIn('office@chicago-reno.com');
+    expect(ticked).toEqual(['review_write', 'lead_write', 'quote_write', 'finance_read', 'expense_write', 'expense_create']);
+    expect(names).toContain('record_review_feedback');
+    expect(names).toContain('record_quote_review');
+  });
+
+  it('starts only the ledger boxes ticked for a non-office account', async () => {
+    const { ticked, names } = await signIn('ben@chicago-reno.com');
+    expect(ticked).toEqual(['review_write', 'lead_write']);
+    expect(names).toContain('record_review_feedback');
+    expect(names).toContain('record_quote_review');
+  });
+});
+
 describe('oauth registration guard', () => {
   it('rejects a client that wants an outside redirect', async () => {
     const app = createOpsAssistantApp(() => fakeDirectory(null));
@@ -531,5 +651,51 @@ describe('oauth registration guard', () => {
     expect(body.client_id).toMatch(/^ctz_client_/);
     expect(body.redirect_uris[0]).toContain('chatgpt.com');
     expect(String(db.prepare.mock.calls[0][0])).toMatch(/ON CONFLICT\(client_id\) DO UPDATE/i);
+  });
+});
+
+describe('attach_expense_receipt', () => {
+  const before = { id: 'exp-1', title: 'T', description: null, date: '2026-10-29T15:00:00Z', total: 10, updatedAt: '2026-10-29T16:00:00Z' };
+  const target = () => ({ bucket: createMockR2(), origin: 'https://worker.test' }) as never;
+  const tool = (jobber: unknown) => callExpenseWriteTool(jobber as never, target(), 'attach_expense_receipt', { expenseId: 'exp-1', pdfBase64: btoa('%PDF-1.4 test') }) as Promise<Record<string, any>>;
+
+  it('sends input.receiptUrl, confirms the read-back and names the web-UI check', async () => {
+    const graphqlRequest = vi.fn().mockResolvedValueOnce({ expense: before }).mockResolvedValueOnce({ expenseEdit: { expense: { id: 'exp-1' }, userErrors: [] } }).mockResolvedValueOnce({ expense: { ...before, updatedAt: '2026-10-29T17:00:00Z' } });
+    const out = await tool({ graphqlRequest });
+    expect(graphqlRequest.mock.calls[1][1].input.receiptUrl).toMatch(/\/assistant-receipt\/\d{13}-[A-Za-z0-9_-]{43}\.pdf$/);
+    expect(out.outcome).toBe('ok');
+    expect(out.verification).toEqual({ fieldsUnchanged: true, updatedAtAdvanced: true });
+    expect(out.message).toContain('web UI');
+  });
+
+  it('rejects a non-PDF and surfaces userErrors', async () => {
+    await expect(callExpenseWriteTool({ graphqlRequest: vi.fn() } as never, target(), 'attach_expense_receipt', { expenseId: 'exp-1', pdfBase64: btoa('hello') })).rejects.toThrow(/%PDF-/);
+    const failed = await tool({ graphqlRequest: vi.fn().mockResolvedValueOnce({ expense: before }).mockResolvedValueOnce({ expenseEdit: { userErrors: [{ message: 'nope' }] } }) });
+    expect(failed.outcome).toBe('failed');
+    expect(failed.userErrors).toEqual(['nope']);
+  });
+
+  it('returns uncertain and never retries a thrown write', async () => {
+    const err = vi.fn().mockResolvedValueOnce({ expense: before }).mockRejectedValueOnce(new Error('timeout'));
+    expect((await tool({ graphqlRequest: err })).outcome).toBe('uncertain');
+    expect(err).toHaveBeenCalledTimes(2);
+  });
+
+  it('attaches when sha256 matches the PDF bytes', async () => {
+    const graphqlRequest = vi.fn().mockResolvedValueOnce({ expense: before }).mockResolvedValueOnce({ expenseEdit: { expense: { id: 'exp-1' }, userErrors: [] } }).mockResolvedValueOnce({ expense: { ...before, updatedAt: '2026-10-29T17:00:00Z' } });
+    const out = await callExpenseWriteTool({ graphqlRequest } as never, target(), 'attach_expense_receipt', { expenseId: 'exp-1', pdfBase64: btoa('%PDF-1.4 test'), sha256: await sha256Hex('%PDF-1.4 test') }) as Promise<Record<string, any>>;
+    expect(out.outcome).toBe('ok');
+  });
+
+  it('rejects a sha256 mismatch before touching R2 or Jobber', async () => {
+    const bucket = createMockR2();
+    const graphqlRequest = vi.fn();
+    await expect(callExpenseWriteTool({ graphqlRequest } as never, { bucket, origin: 'https://worker.test' } as never, 'attach_expense_receipt', { expenseId: 'exp-1', pdfBase64: btoa('%PDF-1.4 test'), sha256: '0'.repeat(64) })).rejects.toThrow(/does not match/);
+    expect(bucket.put).not.toHaveBeenCalled();
+    expect(graphqlRequest).not.toHaveBeenCalled();
+  });
+
+  it('rejects a malformed sha256', async () => {
+    await expect(callExpenseWriteTool({ graphqlRequest: vi.fn() } as never, target(), 'attach_expense_receipt', { expenseId: 'exp-1', pdfBase64: btoa('%PDF-1.4 test'), sha256: 'ABC' })).rejects.toThrow(/64 lowercase hex/);
   });
 });
