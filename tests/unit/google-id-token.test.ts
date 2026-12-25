@@ -36,6 +36,8 @@ describe('verifyGoogleIdToken', () => {
     expect(await verify(await token({}, { alg: 'none' }))).toBeNull();
     expect(await verify('')).toBeNull();
     expect(await verify('a.b.c')).toBeNull();
+    // Both parts are the JSON text `null`.
+    expect(await verify('bnVsbA.bnVsbA.c2ln')).toBeNull();
   });
 
   it('fails, rather than refuses, when Google cannot be reached', async () => {

@@ -33,7 +33,7 @@ function parse(token: string) {
 /** The email in a Google sign-in token, or null unless Google signed it for this client and a `domain` account. */
 export async function verifyGoogleIdToken(token: string, clientId: string, domain: string): Promise<string | null> {
   const parsed = parse(token);
-  if (!parsed || parsed.header.alg !== 'RS256') return null;
+  if (!parsed?.claims || parsed.header?.alg !== 'RS256') return null;
 
   // Google changes its keys; the cache follows the time Google puts on the answer.
   const response = await fetch(GOOGLE_KEYS_URL, { cf: { cacheEverything: true } });
