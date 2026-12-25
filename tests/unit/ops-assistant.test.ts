@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { googleTokens } from './helpers/google-token.js';
 import { CallBudget, pkceS256, redirectUriAllowed, sha256Hex, D1AssistantDirectory, oauthAuthorizationServerMetadata } from '../../worker/src/services/assistant-access.js';
 import { classifyJobberReadError } from '../../worker/src/services/jobber-read.js';
 import { ASSISTANT_QUERIES, EXPENSE_WRITE_TOOLS, OpsAssistantRead, SEARCH_LIMITATIONS, callExpenseWriteTool } from '../../worker/src/services/ops-assistant-read.js';
@@ -560,30 +561,31 @@ describe('oauth client registration', () => {
   });
 });
 
-describe('oauth email step', () => {
-  it('keeps a rejected email on the page', async () => {
-    const directory = fakeDirectory(null);
-    directory.loadTx = async () => JSON.stringify({
-      clientId: 'cotiza-ops-local',
-      redirectUri: 'http://127.0.0.1:8787/oauth/exercise-callback',
-      codeChallenge: 'challenge',
-      state: 'exercise',
-      resource: 'http://127.0.0.1:8787/mcp',
-    });
-    const app = createOpsAssistantApp(() => directory);
-    const response = await app.request('http://127.0.0.1:8787/oauth/authorize', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ tx: 'tx-1', email: 'person@gmail.com' }).toString(),
-    }, { DB: {} } as never);
-    const html = await response.text();
-    expect(response.status).toBe(200);
-    expect(html).toContain('value="person@gmail.com"');
-    expect(html).toContain('@chicago-reno.com');
-  });
-});
-
 describe('oauth consent defaults', () => {
+  let googleToken: Awaited<ReturnType<typeof googleTokens>>;
+  beforeAll(async () => { googleToken = await googleTokens(); });
+  afterAll(() => { vi.unstubAllGlobals(); });
+  const fromGoogle = async (fields: Record<string, string>, cookie = 'csrf-1') => ({ method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: `g_csrf_token=${cookie}` }, body: new URLSearchParams({ state: 'tx-1', g_csrf_token: 'csrf-1', ...fields }).toString() });
+
+  it('refuses a sign-in that Google did not send, and an account outside the company', async () => {
+    const saved: string[] = [];
+    const tx = JSON.stringify({ clientId: 'cotiza-ops-local', redirectUri: 'http://127.0.0.1:8787/oauth/exercise-callback', codeChallenge: 'challenge', state: '', resource: 'http://127.0.0.1:8787/mcp' });
+    const directory: AssistantDirectory = { ...fakeDirectory(null), loadTx: async () => tx, saveTx: async (_id, payload) => { saved.push(payload); } };
+    const app = createOpsAssistantApp(() => directory);
+    const env = { DB: createMockD1() } as never;
+    const url = 'http://127.0.0.1:8787/oauth/google';
+    expect((await app.request(url, await fromGoogle({ credential: await googleToken() }, 'other'), env)).status).toBe(400);
+    const outside = await app.request(url, await fromGoogle({ credential: await googleToken({ email: 'person@gmail.com', hd: undefined }) }), env);
+    expect(outside.status).toBe(401);
+    const page = await outside.text();
+    expect(page).toContain('Sign in with your chicago-reno.com Google account.');
+    expect(page).toContain('data-login_uri="http://127.0.0.1:8787/oauth/google"');
+    expect(page).toContain('data-state="tx-1"');
+    expect(saved).toEqual([]);
+    const allow = { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'tx=tx-1&decision=allow' };
+    expect((await app.request('http://127.0.0.1:8787/oauth/authorize', allow, env)).status).toBe(400);
+  });
+
   async function signIn(email: string) {
     const db = createMockD1();
     configurePrepareResults(db, [
@@ -598,9 +600,12 @@ describe('oauth consent defaults', () => {
     const app = createOpsAssistantApp(() => directory);
     const env = { DB: db } as never;
     const post = (body: URLSearchParams) => app.request('http://127.0.0.1:8787/oauth/authorize', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString() }, env);
-    const html = await (await post(new URLSearchParams({ tx: 'tx-1', email }))).text();
+    const html = await (await app.request('http://127.0.0.1:8787/oauth/google', await fromGoogle({ credential: await googleToken({ email }) }), env)).text();
+    const signedInTx = html.match(/name="tx" value="([^"]+)"/)![1];
+    // The id in the link never becomes a signed-in one.
+    expect((await post(new URLSearchParams({ tx: 'tx-1', decision: 'allow' }))).status).toBe(400);
     const ticked = [...html.matchAll(/name="([a-z_]+)" value="yes" checked/g)].map((m) => m[1]);
-    const form = new URLSearchParams({ tx: 'tx-1', decision: 'allow' });
+    const form = new URLSearchParams({ tx: signedInTx, decision: 'allow' });
     for (const name of ticked) form.set(name, 'yes');
     expect((await post(form)).status).toBe(302);
     const listed = await handleMcpPost(mcp('tools/list'), { directory: fakeDirectory({ ...principal, scope: scope! }), read: new OpsAssistantRead({ graphqlRequest: vi.fn() }, createMockD1() as never), db: createMockD1() as never, budget: new CallBudget() });

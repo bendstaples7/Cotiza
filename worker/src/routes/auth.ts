@@ -11,12 +11,12 @@ function getBearerToken(c: { req: { header: (name: string) => string | undefined
 
 /**
  * POST /login
- * Validate email domain and create session.
+ * Check Google's sign-in token, then create session.
  */
 app.post('/login', async (c) => {
-  const body = await c.req.json() as { email?: string };
+  const body = await c.req.json() as { credential?: string };
   const authService = new AuthService(c.env.DB);
-  const result = await authService.initiateAuth(body.email ?? '');
+  const result = await authService.initiateAuth(body.credential ?? '');
   return c.json({ user: result.user, token: result.token });
 });
 

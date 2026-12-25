@@ -1,4 +1,6 @@
 export * from './types';
+/** Google's public id for Cotiza's sign-in: "Cotiza sign-in" in the office account's Google Cloud project. */
+export const GOOGLE_SIGN_IN_CLIENT_ID = '746817074275-bp7fh27gdr0rua8h5n3opj8s78gqvi01.apps.googleusercontent.com';
 export {
   MEDIA_THUMBNAIL_PREFIX,
   MEDIA_THUMBNAIL_ROUTE,

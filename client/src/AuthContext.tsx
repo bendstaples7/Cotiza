@@ -7,7 +7,8 @@ interface AuthState {
   user: User | null;
   loading: boolean;
   systemsStatus: SystemsStatus;
-  login: (email: string) => Promise<void>;
+  /** Takes the token Google's button returns. */
+  login: (credential: string) => Promise<void>;
   logout: () => Promise<void>;
   recheckSystems: () => Promise<void>;
   recheckSystemsSilent: () => Promise<void>;
@@ -70,10 +71,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       });
   }, [runSystemsCheck]);
 
-  const login = useCallback(async (email: string) => {
+  const login = useCallback(async (credential: string) => {
     setError(null);
     try {
-      const res = await apiLogin(email);
+      const res = await apiLogin(credential);
       setToken(res.token);
       setUser(res.user);
       await runSystemsCheck();

@@ -147,11 +147,11 @@ A local run of `scripts/ops-assistant-exercise.mjs` on 13 Oct 2026 did use the r
 
 2. Start the worker the way you usually do (`npm run dev:worker` from the repo root).
 
-3. Run the same sign-in ChatGPT uses (authorization code and PKCE), then read one live request and its quotes. The script prints counts only. It does not print the token or customer notes.
+3. Read one live request and its quotes with an access token of a connection you made. The script prints counts only. It does not print the token or customer notes.
 
    ```powershell
    $env:OPS_ASSISTANT_BASE_URL = "http://127.0.0.1:8787"
-   $env:OPS_ASSISTANT_EMAIL = "you@chicago-reno.com"
+   $env:OPS_ASSISTANT_TOKEN = "the access token"
    node scripts/ops-assistant-exercise.mjs
    ```
 
@@ -164,7 +164,7 @@ A local run of `scripts/ops-assistant-exercise.mjs` on 13 Oct 2026 did use the r
 3. Server URL: `https://YOUR-WORKER/mcp`
 4. Authentication: **OAuth** (not “No authentication”).
 5. ChatGPT will read `/.well-known/oauth-protected-resource`, register a client, and send the user to `/oauth/authorize`.
-6. Sign in with a `@chicago-reno.com` email and choose **Allow read access**.
+6. Press **Sign in with Google**, pick the `@chicago-reno.com` account and choose **Allow read access**.
 
 The OAuth screens are served by the worker. They are not the main Cotiza app.
 
@@ -174,7 +174,7 @@ Claude uses the same `/mcp` server, OAuth flow and read-only tools as ChatGPT. R
 
 1. In Claude: **Settings → Connectors → Add custom connector**.
 2. Name: `Cotiza Jobber`. URL: `https://social-media-cross-poster.chicago-reno.workers.dev/mcp`. Leave the OAuth client ID and secret blank.
-3. Click **Connect**, sign in with a `@chicago-reno.com` email and choose **Allow read access**. Tick **Also allow recording quote-review feedback** first if this connection should record review decisions.
+3. Click **Connect**, press **Sign in with Google**, pick the `@chicago-reno.com` account and choose **Allow read access**. Tick **Also allow recording quote-review feedback** first if this connection should record review decisions.
 4. To add recording to a connection made before `review:write` existed: **Settings → Connectors → Cotiza Jobber → Disconnect**, then **Connect** again and tick the box. The old token stays read-only until it expires; revoke it from Cotiza if you want it gone sooner.
 
 ## Deploy later (not part of this change)

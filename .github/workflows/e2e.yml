@@ -43,6 +43,8 @@ jobs:
         run: |
           # Apply D1 migrations to local database
           cd "${{ github.workspace }}/worker" && npx wrangler d1 migrations apply DB --local
+          # One signed-in session, in this run's own database (tests/e2e/auth.setup.ts uses it)
+          npx wrangler d1 execute DB --local --command "INSERT INTO users (id, email, name) VALUES ('e2e', 'office@chicago-reno.com', 'office'); INSERT INTO user_settings (id, user_id) VALUES ('e2e', 'e2e'); INSERT INTO sessions (id, user_id, token) VALUES ('e2e', 'e2e', 'e2e-session');"
 
           # Start the Vite client dev server from project root
           cd "${{ github.workspace }}" && npm run dev:client &
