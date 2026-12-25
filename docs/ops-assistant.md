@@ -147,11 +147,11 @@ A local run of `scripts/ops-assistant-exercise.mjs` on 13 Oct 2026 did use the r
 
 2. Start the worker the way you usually do (`npm run dev:worker` from the repo root).
 
-3. Read one live request and its quotes with an access token of a connection you made. The script prints counts only. It does not print the token or customer notes.
+3. Open `/quotes/assistant` in the app you started, make a **Local read token** and copy it. Then read one live request and its quotes with it. The script prints counts only. It does not print the token or customer notes.
 
    ```powershell
-   $env:OPS_ASSISTANT_BASE_URL = "http://127.0.0.1:8787"
-   $env:OPS_ASSISTANT_TOKEN = "the access token"
+   $env:OPS_ASSISTANT_BASE_URL = "http://localhost:8787"
+   $env:OPS_ASSISTANT_TOKEN = "the token you copied"
    node scripts/ops-assistant-exercise.mjs
    ```
 

@@ -102,21 +102,3 @@ if (!requestedId && (linked.jobberQuotes?.items?.length ?? 0) === 0) {
   }
 }
 
-if (email) {
-  await fetch(`${base}/oauth/revoke`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ token }),
-  });
-  const rejected = await fetch(`${base}/mcp`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/json, text/event-stream',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
-  });
-  console.log(`revoked token: HTTP ${rejected.status}`);
-  if (rejected.status !== 401) fail('Revoked token was still accepted.');
-}

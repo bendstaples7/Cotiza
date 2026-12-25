@@ -44,7 +44,7 @@ export default function LoginPage() {
           }
         },
       });
-      window.google!.accounts.id.renderButton(buttonRef.current!, { theme: 'outline', size: 'large', width: 300 });
+      window.google!.accounts.id.renderButton(buttonRef.current!, { theme: 'outline', size: 'large', width: 280 });
     };
     document.head.appendChild(script);
     return () => {
