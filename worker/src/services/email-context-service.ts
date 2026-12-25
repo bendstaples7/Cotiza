@@ -1,5 +1,4 @@
 import type { ActivityLogService } from './activity-log-service.js';
-import { buildMimeReply } from './email-ask-draft.js';
 import { htmlToText } from './invoice-inbox-scan.js';
 
 const GMAIL_API_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me';
@@ -44,15 +43,6 @@ interface TokenResponse {
   access_token: string;
   expires_in: number;
   token_type: string;
-}
-
-/** One Gmail attachment found while searching for a stored ask (card bda3a26d S2). */
-export interface AttachmentCandidate {
-  filename: string;
-  attachmentId: string;
-  messageId: string;
-  from: string;
-  date: string | null;
 }
 
 // ── Service ──────────────────────────────────────────────────────
@@ -470,38 +460,6 @@ export class EmailContextService {
     return messages;
   }
 
-  /** Recent inbox messages to scan for document asks (card bda3a26d). Throws when Gmail cannot be read. */
-  async fetchAskCandidates(limit = 25): Promise<import('./email-ask-scan.js').GmailAskMessage[]> {
-    if (!this.isAvailable()) return [];
-    this.lastReadFailed = false;
-    const accessToken = await this.getAccessToken();
-    if (!accessToken) throw new Error('Gmail token refresh failed');
-    const list = await this.apiFetch<GmailListResponse>(
-      accessToken,
-      '/messages?q=' + encodeURIComponent('in:inbox newer_than:2d') + '&maxResults=' + limit,
-    );
-    if (this.lastReadFailed) throw new Error('Gmail ask list read failed');
-    const messages: import('./email-ask-scan.js').GmailAskMessage[] = [];
-    for (const ref of (list?.messages ?? []).slice(0, limit)) {
-      const msg = await this.apiFetch<GmailMessage>(accessToken, `/messages/${ref.id}?format=full`);
-      if (this.lastReadFailed || !msg) throw new Error('Gmail ask message read failed');
-      const collected = { texts: [] as string[], names: [] as string[], htmls: [] as string[] };
-      collectMimeParts(msg.payload, collected);
-      const ms = Number(msg.internalDate);
-      messages.push({
-        id: ref.id,
-        threadId: msg.threadId,
-        from: this.getHeader(msg.payload?.headers ?? [], 'From'),
-        subject: this.getHeader(msg.payload?.headers ?? [], 'Subject'),
-        bodyText: collected.texts.map((data) => this.decodeBase64(data, Infinity)).filter(Boolean).join('\n').slice(0, INVOICE_BODY_MAX_CHARS),
-        snippet: msg.snippet,
-        attachmentNames: collected.names,
-        receivedAt: Number.isFinite(ms) ? new Date(ms).toISOString() : null,
-      });
-    }
-    return messages;
-  }
-
   /** Mailbox the Gmail token reads, for the invoice poller log line (card fae9e3e9). Never throws. */
   async fetchMailboxAddress(): Promise<string | null> {
     if (!this.isAvailable()) return null;
@@ -527,59 +485,6 @@ export class EmailContextService {
     if (!id) return { ok: false, reason: 'Gmail label create returned no id' };
     const res = await this.gmailPost(token, `/messages/${messageId}/modify`, { addLabelIds: [id] });
     return res.ok ? { ok: true } : { ok: false, reason: res.status === 403 ? 'needs gmail.modify' : `Gmail ${res.status}` };
-  }
-
-  /** Create a Gmail draft reply with one attachment in the source thread. Never sends. */
-  async createDraft(input: {
-    threadId: string;
-    to: string;
-    subject: string;
-    body: string;
-    attachment: { filename: string; attachmentId: string; messageId: string; source: string };
-  }): Promise<{ ok: true; draftId: string; draftUrl: string } | { ok: false; reason: string }> {
-    if (!this.isAvailable()) return { ok: false, reason: 'not configured' };
-    const token = await this.getAccessToken();
-    if (!token) return { ok: false, reason: 'no access token' };
-    const file = await this.fetchAttachment(input.attachment.messageId, input.attachment.attachmentId);
-    if (!file.ok) return { ok: false, reason: file.reason };
-    const raw = buildMimeReply({
-      to: input.to,
-      subject: input.subject,
-      body: input.body,
-      attachment: { filename: input.attachment.filename, data: file.data },
-    });
-    const res = await this.gmailPost<{ id?: string }>(token, '/drafts', { message: { threadId: input.threadId, raw } });
-    if (!res.ok) return { ok: false, reason: res.status === 403 ? 'needs gmail.compose' : `Gmail ${res.status}` };
-    const draftId = res.data?.id;
-    if (!draftId) return { ok: false, reason: 'Gmail draft create returned no id' };
-    return { ok: true, draftId, draftUrl: 'https://mail.google.com/mail/u/0/#drafts?compose=' + draftId };
-  }
-
-  /** Search Gmail for attachment candidates matching a query. Throws when Gmail cannot be read. */
-  async findAttachmentCandidates(query: string, limit = 10): Promise<AttachmentCandidate[]> {
-    if (!this.isAvailable()) return [];
-    this.lastReadFailed = false;
-    const accessToken = await this.getAccessToken();
-    if (!accessToken) throw new Error('Gmail token refresh failed');
-    const list = await this.apiFetch<GmailListResponse>(
-      accessToken,
-      `/messages?q=${encodeURIComponent(query)}&maxResults=${limit}`,
-    );
-    if (this.lastReadFailed) throw new Error('Gmail attachment list read failed');
-    const candidates: AttachmentCandidate[] = [];
-    for (const ref of (list?.messages ?? []).slice(0, limit)) {
-      const msg = await this.apiFetch<GmailMessage>(accessToken, `/messages/${ref.id}?format=full`);
-      if (this.lastReadFailed || !msg) throw new Error('Gmail attachment message read failed');
-      const collected = { texts: [] as string[], names: [] as string[], htmls: [] as string[], attachments: [] as Array<{ filename: string; attachmentId: string }> };
-      collectMimeParts(msg.payload, collected);
-      const from = this.getHeader(msg.payload?.headers ?? [], 'From');
-      const ms = Number(msg.internalDate);
-      const date = Number.isFinite(ms) ? new Date(ms).toISOString() : null;
-      for (const attachment of collected.attachments) {
-        candidates.push({ filename: attachment.filename, attachmentId: attachment.attachmentId, messageId: ref.id, from, date });
-      }
-    }
-    return candidates;
   }
 
   /** Download one Gmail attachment's base64url content. */
