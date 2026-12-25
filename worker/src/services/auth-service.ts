@@ -1,7 +1,10 @@
 import { PlatformError } from '../errors/index.js';
 import type { User } from 'shared';
+import { GOOGLE_SIGN_IN_CLIENT_ID } from 'shared';
+import { verifyGoogleIdToken } from './google-id-token.js';
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const COMPANY_DOMAIN = 'chicago-reno.com';
 
 export class AuthService {
   private readonly db: D1Database;
@@ -10,19 +13,20 @@ export class AuthService {
     this.db = db;
   }
 
-  async initiateAuth(email: string): Promise<{ user: User; token: string }> {
-    const trimmedEmail = (email || '').trim().toLowerCase();
-    if (!trimmedEmail || !trimmedEmail.endsWith('@chicago-reno.com')) {
+  /** Signs in the person Google's token names. Only the company's own Google accounts get in. */
+  async initiateAuth(credential: string): Promise<{ user: User; token: string }> {
+    const normalizedEmail = await verifyGoogleIdToken(credential, GOOGLE_SIGN_IN_CLIENT_ID, COMPANY_DOMAIN);
+    if (!normalizedEmail) {
       throw new PlatformError({
         severity: 'error',
         component: 'AuthModule',
         operation: 'initiateAuth',
-        description: 'Only @chicago-reno.com email addresses can access this platform.',
-        recommendedActions: ['Enter a valid @chicago-reno.com email address'],
+        description: 'Sign in with your chicago-reno.com Google account.',
+        recommendedActions: ['Choose your chicago-reno.com account'],
+        statusCode: 401,
       });
     }
 
-    const normalizedEmail = trimmedEmail;
     const userName = normalizedEmail.split('@')[0];
     const userId = crypto.randomUUID();
     const settingsId = crypto.randomUUID();

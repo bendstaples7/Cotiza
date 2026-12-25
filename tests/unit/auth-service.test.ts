@@ -1,8 +1,18 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+// @vitest-environment node
+import { describe, it, expect, vi, beforeAll, beforeEach, afterAll } from 'vitest';
 import { createMockD1, configurePrepareResults } from './helpers/mock-d1.js';
 import type { MockD1Database } from './helpers/mock-d1.js';
 import { AuthService } from '../../worker/src/services/auth-service.js';
 import { PlatformError } from '../../worker/src/errors/platform-error.js';
+import { Hono } from 'hono';
+import authRoutes from '../../worker/src/routes/auth.js';
+import { errorHandler } from '../../worker/src/middleware/error-handler.js';
+import { googleTokens } from './helpers/google-token.js';
+
+let googleToken: Awaited<ReturnType<typeof googleTokens>>;
+beforeAll(async () => { googleToken = await googleTokens(); });
+afterAll(() => { vi.unstubAllGlobals(); });
+const userRow = { id: 'user-1', email: 'bob@chicago-reno.com', name: 'bob', created_at: '2024-01-01T00:00:00Z', last_active_at: '2024-01-01T00:00:00Z' };
 
 describe('AuthService', () => {
   let db: MockD1Database;
@@ -15,42 +25,27 @@ describe('AuthService', () => {
   });
 
   describe('initiateAuth()', () => {
-    it('rejects empty email', async () => {
+    it('refuses a Google account outside the company, and touches nothing', async () => {
+      const outside = await googleToken({ email: 'person@gmail.com', hd: undefined });
+      await expect(service.initiateAuth(outside)).rejects.toThrow('Sign in with your chicago-reno.com Google account.');
       await expect(service.initiateAuth('')).rejects.toThrow(PlatformError);
+      expect(db.prepare).not.toHaveBeenCalled();
     });
 
-    it('rejects non-chicago-reno.com email', async () => {
-      await expect(service.initiateAuth('user@gmail.com')).rejects.toThrow(
-        'Only @chicago-reno.com email addresses can access this platform.',
-      );
-    });
-
-    it('rejects email with partial domain match', async () => {
-      await expect(service.initiateAuth('user@not-chicago-reno.com')).rejects.toThrow(PlatformError);
-    });
-
-    it('accepts valid @chicago-reno.com email (case-insensitive)', async () => {
-      // upsert user run, SELECT user first, upsert settings run, session insert run
-      configurePrepareResults(db, [
-        { run: { success: true } },
-        {
-          first: {
-            id: 'user-uuid-1',
-            email: 'alice@chicago-reno.com',
-            name: 'alice',
-            created_at: '2024-01-01T00:00:00Z',
-            last_active_at: '2024-01-01T00:00:00Z',
-          },
-        },
-        { run: { success: true } },
-        { run: { success: true } },
-      ]);
-
-      const result = await service.initiateAuth('Alice@Chicago-Reno.COM');
-
-      expect(result.user.email).toBe('alice@chicago-reno.com');
-      expect(result.token).toBeDefined();
-      expect(typeof result.token).toBe('string');
+    it('POST /login answers 401 without a company Google account and signs in with one', async () => {
+      const app = new Hono().route('/api/auth', authRoutes as never);
+      app.onError(errorHandler as never);
+      const login = (body: object) => app.request('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }, { DB: db } as never);
+      expect((await login({ email: 'bob@chicago-reno.com' })).status).toBe(401);
+      db = createMockD1();
+      configurePrepareResults(db, [{ run: {} }, { first: userRow }, { run: {} }, { run: {} }, { run: {} }]);
+      const ok = await login({ credential: await googleToken({ email: 'bob@chicago-reno.com' }) });
+      expect(ok.status).toBe(200);
+      expect(await ok.json()).toMatchObject({ user: { email: 'bob@chicago-reno.com' }, token: expect.any(String) });
     });
 
     it('creates user_settings row on first login', async () => {
@@ -66,7 +61,7 @@ describe('AuthService', () => {
         { run: { success: true } },
       ]);
 
-      await service.initiateAuth('bob@chicago-reno.com');
+      await service.initiateAuth(await googleToken({ email: 'bob@chicago-reno.com' }));
 
       // Third prepare call should be the user_settings INSERT
       expect(db.prepare).toHaveBeenCalledWith(

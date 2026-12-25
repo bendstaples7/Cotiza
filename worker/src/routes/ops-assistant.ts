@@ -1,4 +1,6 @@
 import { Hono } from 'hono';
+import { getCookie } from 'hono/cookie';
+import { GOOGLE_SIGN_IN_CLIENT_ID } from 'shared';
 import type { Bindings } from '../bindings.js';
 import { sessionMiddleware } from '../middleware/session.js';
 import { AuthService } from '../services/auth-service.js';
@@ -501,50 +503,36 @@ function consentPage(txId: string, email: string, offerReviewWrite: boolean, off
 </body></html>`;
 }
 
-function loginPage(txId: string, error = '', email = ''): string {
+interface PendingSignIn {
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  state: string;
+  resource: string;
+  offerReviewWrite?: boolean;
+  offerFinanceRead?: boolean;
+  offerQuoteWrite?: boolean;
+  offerLeadWrite?: boolean;
+  offerExpenseWrite?: boolean;
+  offerExpenseCreate?: boolean;
+  userId?: string;
+  email?: string;
+}
+
+function loginPage(txId: string, origin: string, error = ''): string {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Connect the assistant</title>
+<script src="https://accounts.google.com/gsi/client" async></script>
 <style>
   body { font-family: Georgia, serif; margin: 2rem auto; max-width: 40rem; background: #faf7f2; color: #1c1917; }
-  header, form .row { display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; }
-  form .row label { display: flex; align-items: center; gap: 0.5rem; flex: 1; }
-  input { font: inherit; padding: 0.4rem 0.8rem; flex: 1; min-width: 16rem; }
-  button { font: inherit; padding: 0.4rem 0.8rem; }
-  header p, p.error { margin: 0; }
-  p.error { margin-top: 0.75rem; }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; }
+  header p { margin: 0; }
 </style></head>
 <body>
   <header><h1>Connect the assistant</h1><p>Chicago Reno email</p></header>
-  ${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}
-  <form method="post" action="/oauth/authorize">
-    <input type="hidden" name="tx" value="${escapeHtml(txId)}">
-    <div class="row">
-      <label>Email <input name="email" type="email" autocomplete="email" required value="${escapeHtml(email)}"></label>
-      <button type="submit">Continue</button>
-    </div>
-  </form>
-  <script>
-    const form = document.querySelector('form');
-    let submitting = false;
-    form.addEventListener('submit', async (event) => {
-      event.preventDefault();
-      if (submitting) return;
-      submitting = true;
-      form.querySelectorAll('button[type="submit"]').forEach((button) => { button.disabled = true; });
-      try {
-        const response = await fetch(form.action, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams(new FormData(form)),
-        });
-        document.open();
-        document.write(await response.text());
-        document.close();
-      } catch {
-        HTMLFormElement.prototype.submit.call(form);
-      }
-    });
-  </script>
+  ${error ? `<p role="alert">${escapeHtml(error)}</p>` : ''}
+  <div id="g_id_onload" data-client_id="${GOOGLE_SIGN_IN_CLIENT_ID}" data-ux_mode="redirect" data-login_uri="${origin}/oauth/google" data-hd="chicago-reno.com" data-auto_prompt="false"></div>
+  <div class="g_id_signin" data-state="${escapeHtml(txId)}"></div>
 </body></html>`;
 }
 
@@ -649,7 +637,7 @@ export function createOpsAssistantApp(directoryFor?: (db: D1Database) => Assista
       offerExpenseWrite,
       offerExpenseCreate,
     }), new Date(Date.now() + 10 * 60 * 1000).toISOString());
-    return c.html(loginPage(tx));
+    return c.html(loginPage(tx, url.origin));
   });
 
   app.post('/oauth/authorize', async (c) => {
@@ -658,21 +646,7 @@ export function createOpsAssistantApp(directoryFor?: (db: D1Database) => Assista
     const directory = directoryOf(c.env.DB);
     const payload = await directory.loadTx(tx);
     if (!payload) return c.text('This sign-in link expired.', 400);
-    const pending = JSON.parse(payload) as {
-      clientId: string;
-      redirectUri: string;
-      codeChallenge: string;
-      state: string;
-      resource: string;
-      offerReviewWrite?: boolean;
-      offerFinanceRead?: boolean;
-      offerQuoteWrite?: boolean;
-      offerLeadWrite?: boolean;
-      offerExpenseWrite?: boolean;
-      offerExpenseCreate?: boolean;
-      userId?: string;
-      email?: string;
-    };
+    const pending = JSON.parse(payload) as PendingSignIn;
     const decision = form.get('decision');
     const issuer = originOf(c.req.url);
     if (decision === 'deny') {
@@ -708,34 +682,42 @@ export function createOpsAssistantApp(directoryFor?: (db: D1Database) => Assista
       if (pending.state) back.searchParams.set('state', pending.state);
       return c.redirect(back.toString());
     }
-    const email = (form.get('email') || '').trim();
-    if (!email) {
-      return c.html(loginPage(tx, 'Type your email, then press Continue.'));
-    }
+    return c.text('Sign in first.', 400);
+  });
+
+  // Google's button posts here, with the sign-in request's id as `state`.
+  app.post('/oauth/google', async (c) => {
+    const form = await readForm(c.req);
+    const csrf = getCookie(c, 'g_csrf_token');
+    if (!csrf || csrf !== form.get('g_csrf_token')) return c.text('Sign-in did not finish. Start again from the assistant.', 400);
+    const tx = form.get('state') || '';
+    const directory = directoryOf(c.env.DB);
+    const payload = await directory.loadTx(tx);
+    if (!payload) return c.text('This sign-in link expired.', 400);
+    const pending = JSON.parse(payload) as PendingSignIn;
     try {
-      const auth = new AuthService(c.env.DB);
-      const session = await auth.initiateAuth(email);
-      pending.userId = session.user.id;
-      pending.email = session.user.email;
-      await directory.saveTx(tx, JSON.stringify(pending), new Date(Date.now() + 10 * 60 * 1000).toISOString());
+      const { user } = await new AuthService(c.env.DB).initiateAuth(form.get('credential') || '');
+      pending.userId = user.id;
+      pending.email = user.email;
+      // A new id that only this browser sees: whoever sent the link cannot press Allow for this person.
+      const signedInTx = crypto.randomUUID();
+      await directory.saveTx(signedInTx, JSON.stringify(pending), new Date(Date.now() + 10 * 60 * 1000).toISOString());
+      const office = isPayoutReportUser(user.email);
       return c.html(consentPage(
-        tx,
-        session.user.email,
+        signedInTx,
+        user.email,
         pending.offerReviewWrite === true,
-        pending.offerFinanceRead === true && isPayoutReportUser(session.user.email),
+        pending.offerFinanceRead === true && office,
         // Quote edits are offered only to the office account, like payout reports.
-        pending.offerQuoteWrite === true && isPayoutReportUser(session.user.email),
+        pending.offerQuoteWrite === true && office,
         pending.offerLeadWrite === true,
-        pending.offerExpenseWrite === true && isPayoutReportUser(session.user.email),
-        pending.offerExpenseCreate === true && isPayoutReportUser(session.user.email),
+        pending.offerExpenseWrite === true && office,
+        pending.offerExpenseCreate === true && office,
       ));
     } catch (err) {
-      const message = err instanceof Error ? err.message : '';
-      if (/chicago-reno\.com/i.test(message)) {
-        return c.html(loginPage(tx, 'That email has to end with @chicago-reno.com.', email));
-      }
-      console.error('[ops-assistant] sign-in failed', message.slice(0, 180));
-      return c.html(loginPage(tx, 'Sign-in did not finish. Try again.', email));
+      if (err instanceof PlatformError) return c.html(loginPage(tx, originOf(c.req.url), err.description), 401);
+      console.error('[ops-assistant] sign-in failed', err instanceof Error ? err.message.slice(0, 180) : '');
+      return c.html(loginPage(tx, originOf(c.req.url), 'Sign-in did not finish. Try again.'), 500);
     }
   });
 

@@ -6,8 +6,9 @@ export const AUTH_FILE = path.join(__dirname, '../../.auth/state.json');
 setup('authenticate', async ({ page }) => {
   await page.goto('/login');
 
-  await page.getByLabel('Email').fill('office@chicago-reno.com');
-  await page.getByRole('button', { name: 'Sign in' }).click();
+  // The session is in the test run's own database (.github/workflows/e2e.yml).
+  await page.evaluate(() => localStorage.setItem('session_token', 'e2e-session'));
+  await page.goto('/dashboard');
 
   // Wait for redirect to the dashboard after login — exact path so we don't match /social/dashboard
   await page.waitForURL(/\/dashboard$/, { timeout: 15_000 });
