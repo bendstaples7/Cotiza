@@ -11,8 +11,6 @@ import { handleScheduledSync } from './scheduled/corpus-sync.js';
 import { handleJobberSessionKeepAlive, JOBBER_SESSION_KEEPALIVE_CRON } from './scheduled/jobber-session-keepalive.js';
 import { EmailContextService } from './services/email-context-service.js';
 import { INVOICE_INBOX_CRON, runInvoiceInboxScan } from './services/invoice-inbox-scan.js';
-import { runEmailAskScan } from './services/email-ask-scan.js';
-import { runEmailAskDraft } from './services/email-ask-draft.js';
 import invoiceInboxRoutes from './routes/invoice-inbox.js';
 import authRoutes from './routes/auth.js';
 import mediaRoutes from './routes/media.js';
@@ -33,7 +31,6 @@ import assistantReceiptRoutes, { sweepExpiredReceipts } from './routes/assistant
 import reportRoutes from './routes/reports.js';
 import opsAssistantRoutes from './routes/ops-assistant.js';
 import leadRoutes from './routes/leads.js';
-import emailAsksRoutes from './routes/email-asks.js';
 
 const app = new Hono<{ Bindings: Bindings }>();
 
@@ -194,7 +191,6 @@ app.route('/api/systems', systemsRoutes);
 app.route('/api', reviewRoutes);
 app.route('/api/dashboard', dashboardRoutes);
 app.route('/api/invoice-inbox', invoiceInboxRoutes);
-app.route('/api/email-asks', emailAsksRoutes);
 
 // Error handler (must be registered after routes)
 app.onError(errorHandler);
@@ -206,28 +202,6 @@ export default {
   },
   async scheduled(event: ScheduledEvent, env: Bindings, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(sweepExpiredReceipts(env.R2_BUCKET));
-    // Document-ask watcher (card bda3a26d): shadow only; no draft or send in this slice.
-    if (
-      event.cron === JOBBER_SESSION_KEEPALIVE_CRON &&
-      env.EMAIL_ASK_WATCHER === 'on' &&
-      env.GMAIL_CLIENT_ID?.trim() &&
-      env.GMAIL_CLIENT_SECRET?.trim() &&
-      env.GMAIL_REFRESH_TOKEN?.trim()
-    ) {
-      const service = new EmailContextService(env.GMAIL_CLIENT_ID, env.GMAIL_CLIENT_SECRET, env.GMAIL_REFRESH_TOKEN);
-      ctx.waitUntil(runEmailAskScan(service, env.DB, { apiKey: env.AI_TEXT_API_KEY, apiUrl: env.AI_TEXT_API_URL }));
-    }
-    // Draft replies for stored asks (card bda3a26d S2): off unless EMAIL_ASK_DRAFTS === 'true'. Never sends.
-    if (
-      event.cron === JOBBER_SESSION_KEEPALIVE_CRON &&
-      env.EMAIL_ASK_DRAFTS === 'true' &&
-      env.GMAIL_CLIENT_ID?.trim() &&
-      env.GMAIL_CLIENT_SECRET?.trim() &&
-      env.GMAIL_REFRESH_TOKEN?.trim()
-    ) {
-      const service = new EmailContextService(env.GMAIL_CLIENT_ID, env.GMAIL_CLIENT_SECRET, env.GMAIL_REFRESH_TOKEN);
-      ctx.waitUntil(runEmailAskDraft(service, env.DB));
-    }
     // Invoice inbox (card fae9e3e9): logs vendor invoices as Jobber expenses; dry-run only if INVOICE_INBOX_GO_LIVE is not 'true'.
     if (
       event.cron === INVOICE_INBOX_CRON &&
