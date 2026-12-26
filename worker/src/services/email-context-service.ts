@@ -103,6 +103,8 @@ export class EmailContextService {
       clearTimeout(timeout);
 
       if (!res.ok) {
+        const refusal = (await res.json().catch(() => null)) as { error?: string } | null;
+        console.error(`[gmail] key refused: ${res.status} ${refusal?.error ?? ''}`);
         return null;
       }
 
@@ -483,7 +485,8 @@ export class EmailContextService {
       id = created.data?.id;
     }
     if (!id) return { ok: false, reason: 'Gmail label create returned no id' };
-    const res = await this.gmailPost(token, `/messages/${messageId}/modify`, { addLabelIds: [id] });
+    // A logged email is done: it gets the label and loses its unread mark (card fae9e3e9).
+    const res = await this.gmailPost(token, `/messages/${messageId}/modify`, { addLabelIds: [id], removeLabelIds: ['UNREAD'] });
     return res.ok ? { ok: true } : { ok: false, reason: res.status === 403 ? 'needs gmail.modify' : `Gmail ${res.status}` };
   }
 
@@ -537,19 +540,22 @@ function collectMimeParts(part: MimePartLike | undefined, acc: { texts: string[]
   for (const child of part.parts ?? []) collectMimeParts(child, acc);
 }
 
-/** The one Square invoice link in an email body; null when none or more than one. */
+/** The one Square invoice or receipt link in an email body, without its click-tracking wrapper; null when none or more than one. */
 export function squareInvoiceLink(html: string): string | null {
   const links = new Set<string>();
   for (const match of html.matchAll(/https?:\/\/[^\s"'<>()]+/g)) {
     let url: URL;
     try {
       url = new URL(match[0].replace(/&amp;/g, '&'));
+      // Square wraps every link of the email (payment method, referral, card dashboard) in the same
+      // tracker, so open the wrapper before judging the link (card fae9e3e9 T9).
+      if (url.hostname === 'a.squareupmessaging.com' && url.pathname.startsWith('/CL0/')) {
+        url = new URL(decodeURIComponent(url.pathname.slice('/CL0/'.length).split('/')[0]));
+      }
     } catch {
       continue;
     }
-    if (url.hostname === 'a.squareupmessaging.com' && url.pathname.startsWith('/CL0/')) {
-      links.add(url.toString());
-    } else if ((url.hostname === 'squareup.com' || url.hostname === 'app.squareup.com') && /^\/(?:invoices?|receipts?)(?:\/|$)/.test(url.pathname)) {
+    if (url.protocol === 'https:' && (url.hostname === 'squareup.com' || url.hostname === 'app.squareup.com') && /^\/(?:invoices?|receipts?)(?:\/|$)/.test(url.pathname)) {
       links.add(url.toString());
     }
   }
