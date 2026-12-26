@@ -7,6 +7,16 @@ import {createHash} from 'node:crypto';
 export const ORIGIN='https://secure.getjobber.com';
 export const BILLING=ORIGIN+'/accounts/billing_info/account_and_billing';
 const ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'..');
+let step='start';
+// Step and error name only: fetch, JSON and wrangler messages can quote the session cookie.
+export function failureLine(error){
+ return `Subscription receipt download failed at ${step} (${error?.name??'Error'}). No expense or payment was created.`;
+}
+// wrangler's JS entry, because Node refuses to run npx.cmd without a shell on Windows.
+export function wranglerCommand(){
+ return [process.execPath,[join(ROOT,'node_modules','wrangler','bin','wrangler.js'),'d1','execute','DB','--remote','--json','--command',
+  "SELECT cookies, expires_at FROM jobber_web_session WHERE id = 'default'"]];
+}
 export function selectPayments(rows,month){
  if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))throw Error('Use YYYY-MM.');
  const months=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
@@ -48,26 +58,42 @@ export async function saveReceipt({url,payment,outputDir,download}){
  return {filename,skipped:false,sha256:createHash('sha256').update(bytes).digest('hex')};
 }
 function readSession(){
- const executable=process.platform==='win32'?'npx.cmd':'npx';
- const raw=execFileSync(executable,['wrangler','d1','execute','DB','--remote','--json','--command',
-  "SELECT cookies, expires_at FROM jobber_web_session WHERE id = 'default'"],
-  {cwd:join(ROOT,'worker'),encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:60000});
+ step='session read';
+ const [command,args]=wranglerCommand();
+ const raw=execFileSync(command,args,{cwd:join(ROOT,'worker'),encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:60000});
  const row=JSON.parse(raw)?.[0]?.results?.[0];
  if(!row?.cookies||!(Date.parse(row.expires_at)>Date.now()))throw Error('Jobber web session needs refresh.');
  return row.cookies;
 }
-// Read the semantic dt/dd payment rows; CSS module class names are unstable.
-export function paymentRows(){
+// Runs in the page, where run() installs it as window.__paymentSection: page functions cannot call module functions.
+export function paymentSection(){
  const heading=Array.from(document.querySelectorAll('h3')).find(e=>e.textContent.trim()==='Payment history');
  let section=heading?.parentElement;
  while(section&&!section.querySelector('dl'))section=section.parentElement;
- return Array.from(section?.querySelectorAll('dl dd')??[]).map((dd,index)=>({
+ return section??null;
+}
+// Runs in the page. Structure only: every digit is masked, so no amounts, dates or account numbers are kept.
+export function pageOutline(){
+ const clean=text=>text.trim().replace(/\s+/g,' ').replace(/\d/g,'#').slice(0,80);
+ const all=selector=>Array.from(document.querySelectorAll(selector));
+ return {
+  headings:all('h1,h2,h3,h4').map(e=>e.tagName+': '+clean(e.textContent)),
+  controls:all('button,a,[role="tab"]').map(e=>e.tagName+': '+clean(e.textContent)).slice(0,200),
+  billingText:all('body *').filter(e=>!e.children.length&&!['SCRIPT','STYLE'].includes(e.tagName)&&/payment|billing|invoice|receipt/i.test(e.textContent)).map(e=>e.tagName+': '+clean(e.textContent)).slice(0,200),
+  testIds:[...new Set(all('[data-testid]').map(e=>clean(e.getAttribute('data-testid'))))].slice(0,200),
+  iframes:all('iframe').map(e=>{try{return new URL(e.src).origin;}catch{return 'no url';}})
+ };
+}
+// Read the semantic dt/dd payment rows; CSS module class names are unstable.
+export function paymentRows(){
+ return Array.from(window.__paymentSection()?.querySelectorAll('dl dd')??[]).map((dd,index)=>({
   index,date:dd.previousElementSibling?.textContent.trim()??'',
   amount:dd.textContent.replace(/Receipt/g,'').trim(),paid:!!dd.querySelector('[data-testid="paidInvoice"]')
  }));
 }
 export async function run({month,outputDir,session,launch,fetchImpl=fetch}){
  if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))throw Error('Use YYYY-MM.');
+ step='browser start';
  const browser=await launch();
  try{
   const context=browser.defaultBrowserContext();
@@ -76,10 +102,25 @@ export async function run({month,outputDir,session,launch,fetchImpl=fetch}){
    return {name:part.slice(0,i).trim(),value:part.slice(i+1).trim(),domain:'.getjobber.com',path:'/',secure:true};
   }));
   const page=await browser.newPage();
+  step='billing page';
   await page.goto(BILLING,{waitUntil:'networkidle2',timeout:60000});
   if(!page.url().startsWith(BILLING))throw Error('Jobber login or billing access required.');
-  await page.waitForFunction(()=>Array.from(document.querySelectorAll('h3')).some(e=>e.textContent.trim()==='Payment history'),{timeout:30000});
-  const payments=selectPayments(await page.evaluate(paymentRows),month);
+  step='payment history';
+  try{
+   await page.waitForFunction(()=>Array.from(document.querySelectorAll('h3')).some(e=>e.textContent.trim()==='Payment history'),{timeout:30000});
+  }catch(error){
+   const outline=await page.evaluate(pageOutline).catch(()=>null);
+   if(outline){
+    await mkdir(outputDir,{recursive:true});
+    await writeFile(join(outputDir,'billing-page-outline.json'),JSON.stringify(outline,null,2),{mode:0o600});
+   }
+   throw error;
+  }
+  await page.evaluate(`window.__paymentSection=${paymentSection}`);
+  const rows=await page.evaluate(paymentRows);
+  step='month selection';
+  const payments=selectPayments(rows,month);
+  step='receipt download';
   const files=[];
   for(const payment of payments){
    const pending=browser.waitForTarget(t=>{
@@ -88,9 +129,7 @@ export async function run({month,outputDir,session,launch,fetchImpl=fetch}){
    // Handle rejection immediately while the click is pending.
    pending.catch(()=>{});
    await page.evaluate(index=>{
-    const heading=Array.from(document.querySelectorAll('h3')).find(e=>e.textContent.trim()==='Payment history');
-    let section=heading?.parentElement;while(section&&!section.querySelector('dl'))section=section.parentElement;
-    const dd=section.querySelectorAll('dl dd')[index];
+    const dd=window.__paymentSection().querySelectorAll('dl dd')[index];
     const buttons=Array.from(dd.querySelectorAll('button')).filter(b=>b.textContent.trim()==='Receipt');
     if(buttons.length!==1)throw Error('Receipt control changed.');
     buttons[0].click();
@@ -121,5 +160,5 @@ async function main(){
  console.log(JSON.stringify({month,downloaded:files.filter(f=>!f.skipped).length,skipped:files.filter(f=>f.skipped).length}));
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
- main().catch(()=>{console.error('Subscription receipt download failed. Check Jobber session, billing access, and receipt availability. No expense or payment was created.');process.exitCode=1;});
+ main().catch(error=>{console.error(failureLine(error));process.exitCode=1;});
 }

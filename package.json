@@ -9,6 +9,7 @@
   "scripts": {
     "test": "vitest --run && node --test tests/unit/weekly-report-runner.test.mjs",
     "test:watch": "vitest",
+    "test:receipts": "node --test tests/unit/subscription-receipts.test.mjs tests/unit/subscription-drive.test.mjs",
     "verify:deploy-health": "vitest --run tests/integration/deploy-health-gate.test.ts tests/unit/config-critical-secrets.test.ts",
     "lint": "eslint worker/src",
     "dev:client": "npm run dev --workspace=client",
