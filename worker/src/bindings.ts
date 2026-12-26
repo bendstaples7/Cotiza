@@ -50,6 +50,8 @@ export interface Bindings {
   GMAIL_CLIENT_SECRET: string;
   /** Gmail API OAuth refresh token (with https://www.googleapis.com/auth/gmail.readonly scope) for email context enrichment. */
   GMAIL_REFRESH_TOKEN: string;
+  /** Optional second mailbox for the invoice poller only: (card f9e131f8 T10). */
+  GMAIL_REFRESH_TOKEN_OFFICE?: string;
   /** Invoice-inbox poller: "true" turns the live Jobber write on; unset or anything else stays dry-run. */
   INVOICE_INBOX_GO_LIVE?: string;
   /** Public origin the private receipt route is published under when logging an invoice expense. */

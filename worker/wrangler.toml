@@ -64,6 +64,7 @@ INVOICE_INBOX_ORIGIN = "https://social-media-cross-poster.chicago-reno.workers.d
 # QUO_API_KEY              — Quo (OpenPhone) API key: call and text history on the lead page (optional)
 # QUO_PHONE_NUMBER_ID      — Quo phone number id (PN...) to read (optional)
 # GMAIL_REFRESH_TOKEN      — OAuth refresh token with https://www.googleapis.com/auth/gmail.readonly scope (email context enrichment)
+# GMAIL_REFRESH_TOKEN_OFFICE — optional: refresh token of the office mailbox (read + modify), second mailbox of the invoice poller
 
 [triggers]
 # Run corpus sync daily at 3:00 AM UTC to keep quote history and quantity data fresh.
