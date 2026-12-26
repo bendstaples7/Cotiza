@@ -27,8 +27,6 @@ const EXPENSE_CREATE = `mutation AssistantExpenseCreate($input: ExpenseCreateInp
 export const EXPENSE_CREATE_QUERIES = { EXPENSES_QUERY, EXPENSE_QUERY, EXPENSE_CREATE };
 
 const RECEIPT_HOSTS = new Set(['squareup.com', 'app.squareup.com']);
-// Only logExpense's own receipt path accepts a Home Depot web link, never attach_expense_receipt.
-const HOME_DEPOT_HOSTS = new Set(['homedepot.com', 'www.homedepot.com']);
 const TRACKING_HOSTS = new Set(['a.squareupmessaging.com']);
 const MAX_RECEIPT_BYTES = 5 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
@@ -78,20 +76,19 @@ function requireTotal(raw: Record<string, unknown>): number {
   return Math.round(value * 100) / 100;
 }
 
-function allowedReceiptUrl(url: URL, hosts: Set<string> = RECEIPT_HOSTS): boolean {
-  return url.protocol === 'https:' && hosts.has(url.hostname) && !url.username && !url.password;
+function allowedReceiptUrl(url: URL): boolean {
+  return url.protocol === 'https:' && RECEIPT_HOSTS.has(url.hostname) && !url.username && !url.password;
 }
 
-/** Accept a direct Square invoice link or a Square click-tracking wrapper around one. Home Depot links are allowed only on logExpense's own receipt path. */
-export function normalizeReceiptUrl(raw: string, allowHomeDepot = false): string {
+/** Accept a direct Square invoice link or a Square click-tracking wrapper around one. */
+export function normalizeReceiptUrl(raw: string): string {
   let url: URL;
   try { url = new URL(raw); } catch { throw new InvalidAssistantArgs('receiptUrl is not a valid URL.'); }
   if (TRACKING_HOSTS.has(url.hostname) && url.pathname.startsWith('/CL0/')) {
     const wrapped = url.pathname.slice('/CL0/'.length).split('/')[0];
     try { url = new URL(decodeURIComponent(wrapped)); } catch { throw new InvalidAssistantArgs('receiptUrl tracking link does not wrap a valid URL.'); }
   }
-  const hosts = allowHomeDepot ? new Set([...RECEIPT_HOSTS, ...HOME_DEPOT_HOSTS]) : RECEIPT_HOSTS;
-  if (!allowedReceiptUrl(url, hosts)) throw new InvalidAssistantArgs(`receiptUrl must be an https link on ${[...hosts].join(' or ')}.`);
+  if (!allowedReceiptUrl(url)) throw new InvalidAssistantArgs(`receiptUrl must be an https link on ${[...RECEIPT_HOSTS].join(' or ')}.`);
   return url.toString();
 }
 
@@ -123,9 +120,16 @@ async function readBounded(body: ReadableStream<Uint8Array> | null): Promise<Uin
   return out;
 }
 
+type ReceiptPdf = { ok: true; pdf: Uint8Array } | { ok: false; reason: string };
+
+function checkPdf(body: Uint8Array): ReceiptPdf {
+  if (body.byteLength > MAX_RECEIPT_BYTES) return { ok: false, reason: 'too_large' };
+  if (String.fromCharCode(...body.slice(0, 5)) !== '%PDF-') return { ok: false, reason: 'not_a_pdf' };
+  return { ok: true, pdf: body };
+}
+
 /** Download the receipt PDF, following redirects by hand so every hop stays on an allowed host. */
-async function downloadReceipt(fetcher: ReceiptFetcher, url: string, allowHomeDepot = false): Promise<{ ok: true; pdf: Uint8Array } | { ok: false; reason: string }> {
-  const hosts = allowHomeDepot ? new Set([...RECEIPT_HOSTS, ...HOME_DEPOT_HOSTS]) : RECEIPT_HOSTS;
+async function downloadReceipt(fetcher: ReceiptFetcher, url: string): Promise<ReceiptPdf> {
   let current = url;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     let response: Response;
@@ -135,7 +139,7 @@ async function downloadReceipt(fetcher: ReceiptFetcher, url: string, allowHomeDe
       const location = response.headers.get('location');
       let next: URL;
       try { next = new URL(location ?? '', current); } catch { return { ok: false, reason: 'bad_redirect' }; }
-      if (!location || !allowedReceiptUrl(next, hosts)) return { ok: false, reason: 'redirect_off_allowlist' };
+      if (!location || !allowedReceiptUrl(next)) return { ok: false, reason: 'redirect_off_allowlist' };
       current = next.toString();
       continue;
     }
@@ -145,8 +149,7 @@ async function downloadReceipt(fetcher: ReceiptFetcher, url: string, allowHomeDe
     }
     const body = await readBounded(response.body);
     if (typeof body === 'string') return { ok: false, reason: body };
-    if (String.fromCharCode(...body.slice(0, 5)) !== '%PDF-') return { ok: false, reason: 'not_a_pdf' };
-    return { ok: true, pdf: body };
+    return checkPdf(body);
   }
   return { ok: false, reason: 'too_many_redirects' };
 }
@@ -193,18 +196,17 @@ export async function logExpense(
   target: ReceiptTarget,
   userId: string,
   args: unknown,
-  fetchReceipt: ReceiptFetcher = defaultFetcher,
+  /** How to download receiptUrl, or the receipt PDF itself when the caller already has it (an email attachment). */
+  receipt: ReceiptFetcher | Uint8Array = defaultFetcher,
 ) {
   const raw = objectArgs(args);
-  onlyKeys(raw, ['sourceKey', 'title', 'description', 'date', 'total', 'receiptUrl', 'noReceipt', 'jobId']);
+  onlyKeys(raw, ['sourceKey', 'title', 'description', 'date', 'total', 'receiptUrl', 'jobId']);
   const sourceKey = text(raw, 'sourceKey', 120, true)!;
   const title = text(raw, 'title', 120, true)!;
   const description = text(raw, 'description', 2000, true)!;
   const date = requireDate(raw);
   const total = requireTotal(raw);
-  // A no-receipt expense (a Home Depot web-link receipt) skips the PDF download entirely.
-  const noReceipt = raw.noReceipt === true;
-  const receiptUrl = noReceipt ? null : normalizeReceiptUrl(text(raw, 'receiptUrl', 2048, true)!, true);
+  const receiptUrl = typeof receipt !== 'function' ? null : normalizeReceiptUrl(text(raw, 'receiptUrl', 2048, true)!);
   // A matched Jobber job id links the expense to that job (card f9e131f8 T4/T8). Jobber encodes
   // ids as base64 (standard or url-safe), so allow those characters only.
   const jobId = text(raw, 'jobId', 200, false);
@@ -245,25 +247,22 @@ export async function logExpense(
     return failed('duplicate_check_failed', `Could not check Jobber for an existing expense, so nothing was created. (${safeMessage(err)})`, sourceKey);
   }
 
-  // 3. Receipt: download before creating anything, then serve it from our private short-lived URL.
-  // A no-receipt expense (a Home Depot web-link receipt) is created with no attached file.
-  let jobberReceiptUrl: string | undefined;
-  if (receiptUrl) {
-    const receipt = await downloadReceipt(fetchReceipt, receiptUrl, true);
-    if (!receipt.ok) {
-      await release();
-      return failed('receipt_unavailable', `The receipt link could not be downloaded as a PDF (${receipt.reason}). Nothing was created.`, sourceKey, receipt.reason);
-    }
-    try {
-      jobberReceiptUrl = await publishReceipt(target, receipt.pdf);
-    } catch (err) {
-      await release();
-      return failed('receipt_store_failed', `Could not store the receipt, so nothing was created. (${safeMessage(err)})`, sourceKey);
-    }
+  // 3. Receipt: have the PDF before creating anything, then serve it from our private short-lived URL.
+  const file = typeof receipt !== 'function' ? checkPdf(receipt) : await downloadReceipt(receipt, receiptUrl!);
+  if (!file.ok) {
+    await release();
+    return failed('receipt_unavailable', `The receipt could not be read as a PDF (${file.reason}). Nothing was created.`, sourceKey, file.reason);
+  }
+  let jobberReceiptUrl: string;
+  try {
+    jobberReceiptUrl = await publishReceipt(target, file.pdf);
+  } catch (err) {
+    await release();
+    return failed('receipt_store_failed', `Could not store the receipt, so nothing was created. (${safeMessage(err)})`, sourceKey);
   }
 
   // 4. Create once.
-  const input: Record<string, unknown> = { title, description, date: `${date}T12:00:00Z`, total, ...(jobberReceiptUrl ? { receiptUrl: jobberReceiptUrl } : {}), ...(jobId ? { linkedJobId: jobId } : {}) };
+  const input: Record<string, unknown> = { title, description, date: `${date}T12:00:00Z`, total, receiptUrl: jobberReceiptUrl, ...(jobId ? { linkedJobId: jobId } : {}) };
   let created: { expenseCreate?: { expense?: ExpenseNode | null; userErrors?: Array<{ message?: string }> } | null };
   try {
     created = await jobber.graphqlRequest(EXPENSE_CREATE, { input });
@@ -308,20 +307,18 @@ export async function logExpense(
     expenseId,
     verified,
     expense: stored ?? mapExpense(created.expenseCreate!.expense!),
-    receipt: jobberReceiptUrl
-      ? { submitted: true, note: 'The Jobber API cannot show receipts back. Confirm the PDF on the expense in Jobber\'s web UI.' }
-      : { submitted: false, note: 'No file was attached; the receipt link is in the description.' },
+    receipt: { submitted: true, note: 'The Jobber API cannot show receipts back. Confirm the PDF on the expense in Jobber\'s web UI.' },
   };
 }
 
 export const EXPENSE_CREATE_TOOL = {
   name: 'log_expense',
-  description: 'Create one Chicago Reno expense in Jobber from a paid vendor invoice, at most once per sourceKey (e.g. "20four7VA invoice #5511-R-0026"; the description must contain it). Checks Jobber for an existing expense mentioning sourceKey, downloads the receipt first (a Square invoice PDF link, or a Home Depot order link with noReceipt), creates the expense with the receipt, and reads it back. Pass receiptUrl, or noReceipt:true for a Home Depot web-link receipt. Pass jobId to link the expense to a matched Jobber job. Outcomes: created, duplicate, unresolved_prior_attempt, unknown, failed. Only created or duplicate mean it is in Jobber. Never retry after unknown. Office account only.',
+  description: 'Create one Chicago Reno expense in Jobber from a paid vendor invoice, at most once per sourceKey (e.g. "20four7VA invoice #5511-R-0026"; the description must contain it). Checks Jobber for an existing expense mentioning sourceKey, downloads the receipt first (a Square invoice PDF link), creates the expense with the receipt, and reads it back. Pass jobId to link the expense to a matched Jobber job. Outcomes: created, duplicate, unresolved_prior_attempt, unknown, failed. Only created or duplicate mean it is in Jobber. Never retry after unknown. Office account only.',
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   inputSchema: {
     type: 'object',
     additionalProperties: false,
-    required: ['sourceKey', 'title', 'description', 'date', 'total'],
+    required: ['sourceKey', 'title', 'description', 'date', 'total', 'receiptUrl'],
     properties: {
       sourceKey: { type: 'string', maxLength: 120 },
       title: { type: 'string', maxLength: 120 },
@@ -329,7 +326,6 @@ export const EXPENSE_CREATE_TOOL = {
       date: { type: 'string', description: 'YYYY-MM-DD' },
       total: { type: 'number', exclusiveMinimum: 0 },
       receiptUrl: { type: 'string', description: 'Square invoice PDF link (click-tracking wrapper accepted).' },
-      noReceipt: { type: 'boolean', description: 'True to skip the PDF download for a Home Depot web-link receipt (put the link in the description).' },
       jobId: { type: 'string', description: 'Matched Jobber job encoded id to link the expense to.' },
     },
   },
