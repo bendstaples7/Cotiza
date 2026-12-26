@@ -1,4 +1,5 @@
-import { logExpense, type ReceiptFetcher } from './jobber-expense-create.js';
+import { logExpense, mentionsSource, type ReceiptFetcher } from './jobber-expense-create.js';
+import { EXPENSE_QUERIES, expenseDateFilter } from './ops-assistant-expenses.js';
 import type { JobberReadClient, ReceiptTarget } from './ops-assistant-read.js';
 
 const SENDER_HINTS = [/20four7/i, /four7\s*va/i];
@@ -11,6 +12,8 @@ const HOME_DEPOT_SENDER = /<[^>]*@(?:[a-z0-9-]+\.)*homedepot\.com(?![.\w-])[^>]*
 const HOME_DEPOT_RECEIPT = /\b(?:receipt|order|purchase|e-?receipt)\b/i;
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const MAX_PER_RUN = 25;
+/** Vendors (squashed) whose invoices are logged with nobody looking; any other vendor goes to the review list (card fae9e3e9). */
+const AUTO_LOG_VENDORS = ['20four7va'];
 
 const HOME_DEPOT_JOBS_QUERY = `query InvoiceInboxJobs($first: Int!, $after: String) {
   jobs(first: $first, after: $after) { edges { node { id jobNumber title jobStatus property { address { street1 street2 city province postalCode } } } } pageInfo { hasNextPage endCursor } }
@@ -256,20 +259,16 @@ export async function scanInvoiceInbox(deps: {
   return result;
 }
 
-interface WouldLogRow { status: string; dedupe_key: string | null; vendor: string | null; invoice_number: string | null; amount: number | null; expense_date: string | null; jobber_job_id: string | null }
+interface WouldLogRow { status: string; reason: string | null; dedupe_key: string | null; vendor: string | null; invoice_number: string | null; amount: number | null; expense_date: string | null; jobber_job_id: string | null }
 interface ExpenseNode { id?: string; title?: string | null; description?: string | null; total?: number | null; date?: string | null }
-interface ExistingExpense { found: ExpenseNode | null; complete: boolean }
+/** `priorTitle`: the name this vendor's latest expense carries, so a new one reads the same. */
+interface ExistingExpense { found: ExpenseNode | null; complete: boolean; priorTitle?: string | null }
 export interface InvoiceLiveDeps { jobber: JobberReadClient; target: ReceiptTarget; userId: string; log?: typeof logExpense; fetchReceipt?: ReceiptFetcher; label?: (messageId: string) => Promise<{ ok: true } | { ok: false; reason: string }>; homeDepotGoLive?: boolean }
 
 const DAY_MS = 86_400_000;
-const EXPENSE_PAGE_SIZE = 100;
+const EXPENSE_PAGE_SIZE = 50;
 const MAX_EXPENSE_PAGES = 10;
-const squashed = (v: string) => v.toLowerCase().replace(/[^a-z0-9]/g, '');
-
-// The shared AssistantExpenseDupes query takes no cursor, so page the expenses by hand.
-const EXPENSE_PAGES_QUERY = `query InvoiceInboxExpenses($first: Int!, $after: String) {
-  expenses(first: $first, after: $after) { edges { node { id title description total date } } pageInfo { hasNextPage endCursor } }
-}`;
+const NO_RECEIPT_LINK = 'no receipt link in the email';
 
 /** Whole calendar days between two YYYY-MM-DD dates, or null when either is unparseable. */
 function dayGap(a: string, b: string): number | null {
@@ -279,10 +278,14 @@ function dayGap(a: string, b: string): number | null {
   return Math.abs(da - db) / DAY_MS;
 }
 
-/** The hand-entered Jobber expense that would duplicate this invoice, if any. */
+/**
+ * The Jobber expense that already records this invoice, if any: same vendor, amount and day
+ * (within one), or the vendor together with the invoice number on any day.
+ */
 async function findExistingExpense(
   jobber: JobberReadClient,
   vendor: string,
+  invoiceNumber: string | null,
   amount: number,
   expenseDate: string,
 ): Promise<ExistingExpense> {
@@ -292,25 +295,40 @@ async function findExistingExpense(
       pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
     } | null;
   };
-  const needle = squashed(vendor);
+  const needle = squash(vendor);
   if (!needle) return { found: null, complete: false };
+  const words = (node: ExpenseNode) => `${node.title ?? ''}\n${node.description ?? ''}`;
+  // Jobber narrows to the days around the invoice, so the check does not depend on how many expenses exist.
+  const filter = expenseDateFilter(expenseDate, expenseDate);
   let after: string | null = null;
-  for (let page = 0; page < MAX_EXPENSE_PAGES; page++) {
-    const reply: ExpensePage = await jobber.graphqlRequest<ExpensePage>(EXPENSE_PAGES_QUERY, { first: EXPENSE_PAGE_SIZE, after });
+  let complete = false;
+  for (let page = 0; page < MAX_EXPENSE_PAGES && !complete; page++) {
+    const reply: ExpensePage = await jobber.graphqlRequest<ExpensePage>(EXPENSE_QUERIES.EXPENSES_QUERY, { first: EXPENSE_PAGE_SIZE, after, searchTerm: null, filter });
     const found = (reply.expenses?.edges ?? []).map((edge) => edge.node).find((node) => {
       if (!node.id) return false;
       if (Math.round(Number(node.total) * 100) !== Math.round(amount * 100)) return false;
       const gap = dayGap(String(node.date ?? '').slice(0, 10), expenseDate);
       if (gap === null || gap > 1) return false;
-      return squashed(`${node.title ?? ''}\n${node.description ?? ''}`).includes(needle);
+      return squash(words(node)).includes(needle);
     });
     if (found) return { found, complete: true };
     const pageInfo = reply.expenses?.pageInfo;
-    if (!pageInfo?.hasNextPage) return { found: null, complete: true };
-    if (!pageInfo.endCursor) break;
-    after = pageInfo.endCursor;
+    if (!pageInfo?.hasNextPage) complete = true;
+    else if (!pageInfo.endCursor) break;
+    else after = pageInfo.endCursor;
   }
-  return { found: null, complete: false };
+  if (!complete) return { found: null, complete: false };
+  if (!invoiceNumber) return { found: null, complete: true };
+  // A hand entry dated another day still names the invoice number.
+  const byNumber: ExpensePage = await jobber.graphqlRequest<ExpensePage>(EXPENSE_QUERIES.EXPENSES_QUERY, { first: 20, after: null, searchTerm: invoiceNumber, filter: null });
+  const named = (byNumber.expenses?.edges ?? []).map((edge) => edge.node)
+    .find((node) => Boolean(node.id) && mentionsSource(words(node), invoiceNumber) && squash(words(node)).includes(needle));
+  if (named || !AUTO_LOG_VENDORS.includes(needle)) return { found: named ?? null, complete: true };
+  const byVendor: ExpensePage = await jobber.graphqlRequest<ExpensePage>(EXPENSE_QUERIES.EXPENSES_QUERY, { first: 20, after: null, searchTerm: vendor, filter: null });
+  const latest = (byVendor.expenses?.edges ?? []).map((edge) => edge.node)
+    .filter((node) => squash(node.title ?? '').includes(needle))
+    .sort((a, b) => String(b.date ?? '').localeCompare(String(a.date ?? '')))[0];
+  return { found: null, complete: true, priorTitle: latest?.title ?? null };
 }
 
 async function setItem(db: D1Database, id: string, status: string, reason: string | null, expenseId: string | null = null): Promise<void> {
@@ -362,28 +380,31 @@ async function logWouldLogRows(
   messages: GmailInvoiceMessage[],
   db: D1Database,
   live: InvoiceLiveDeps,
-): Promise<{ logged: number; skipped: number; uncertain: number }> {
+): Promise<{ logged: number; skipped: number; uncertain: number; retry: number }> {
   const log = live.log ?? logExpense;
-  const result = { logged: 0, skipped: 0, uncertain: 0 };
+  const result = { logged: 0, skipped: 0, uncertain: 0, retry: 0 };
   for (const message of messages.slice(0, MAX_PER_RUN)) {
     const row = await db
-      .prepare('SELECT status, dedupe_key, vendor, invoice_number, amount, expense_date, jobber_job_id FROM invoice_inbox_items WHERE message_id = ?')
+      .prepare('SELECT status, reason, dedupe_key, vendor, invoice_number, amount, expense_date, jobber_job_id FROM invoice_inbox_items WHERE message_id = ?')
       .bind(message.id)
       .first<WouldLogRow>();
-    if (!row || row.status !== 'would_log' || !row.dedupe_key || row.amount === null || !row.expense_date) continue;
+    // A row parked before its receipt link could be read (T9) is picked up again once the link is there.
+    const rescued = row?.status === 'uncertain' && row.reason === NO_RECEIPT_LINK && Boolean(message.receiptUrl);
+    if (!row || (row.status !== 'would_log' && !rescued) || !row.dedupe_key || row.amount === null || !row.expense_date) continue;
     // Home Depot logging is off until HOME_DEPOT_GO_LIVE is 'true'; leave the matched row would_log.
     if ((row.vendor ?? '') === 'Home Depot' && live.homeDepotGoLive !== true) continue;
     if (!message.receiptUrl) {
-      await setItem(db, message.id, 'uncertain', 'no receipt link in the email');
+      await setItem(db, message.id, 'uncertain', NO_RECEIPT_LINK);
       result.uncertain++;
       continue;
     }
     let existing: ExistingExpense;
     try {
-      existing = await findExistingExpense(live.jobber, row.vendor ?? '', row.amount, row.expense_date);
+      existing = await findExistingExpense(live.jobber, row.vendor ?? '', row.invoice_number, row.amount, row.expense_date);
     } catch {
-      await setItem(db, message.id, 'uncertain', 'existing-expense check failed');
-      result.uncertain++;
+      // Jobber could not be read: nothing was created, so the next run tries again.
+      await setItem(db, message.id, 'would_log', 'retry: existing-expense check failed');
+      result.retry++;
       continue;
     }
     if (!existing.complete) {
@@ -398,9 +419,14 @@ async function logWouldLogRows(
     }
     const vendor = row.vendor ?? '';
     const homeDepot = vendor === 'Home Depot';
+    if (!homeDepot && !AUTO_LOG_VENDORS.includes(squash(vendor))) {
+      await setItem(db, message.id, 'uncertain', 'vendor not on the auto-log list');
+      result.uncertain++;
+      continue;
+    }
     const base = {
       sourceKey: row.dedupe_key,
-      title: `${vendor} ${row.invoice_number ?? ''}`.trim().slice(0, 120),
+      title: (existing.priorTitle ?? `${vendor} ${row.invoice_number ?? ''}`).trim().slice(0, 120),
       // A Home Depot e-receipt is a web link, not a PDF: the order number and link go in the
       // description, and the row is logged with no file when the link is not a PDF.
       description: homeDepot
@@ -432,15 +458,17 @@ async function logWouldLogRows(
       const applied = await live.label?.(message.id);
       if (applied && !applied.ok) await setItem(db, message.id, 'logged', `label skipped: ${applied.reason}`, expenseId);
     } else {
+      const notPdf = 'failure' in outcome && outcome.failure.code === 'receipt_unavailable' && outcome.failure.detail === 'not_a_pdf';
+      // logExpense gave its claim back for these three, so nothing exists in Jobber and the next run may try again.
+      const retry = 'failure' in outcome && !notPdf && ['duplicate_check_failed', 'receipt_unavailable', 'receipt_store_failed'].includes(outcome.failure.code);
       const reason = 'message' in outcome && typeof outcome.message === 'string'
         ? outcome.message
         : 'failure' in outcome
-          ? outcome.failure.code === 'receipt_unavailable' && outcome.failure.detail === 'not_a_pdf'
-            ? 'receipt is not a PDF'
-            : outcome.failure.message
+          ? notPdf ? 'receipt is not a PDF' : outcome.failure.message
           : 'log_expense did not confirm the expense';
-      await setItem(db, message.id, 'uncertain', reason);
-      result.uncertain++;
+      await setItem(db, message.id, retry ? 'would_log' : 'uncertain', retry ? `retry: ${reason}` : reason);
+      if (retry) result.retry++;
+      else result.uncertain++;
     }
   }
   return result;
@@ -475,7 +503,7 @@ export async function runInvoiceInboxScan(
       const matched = await matchHomeDepotJobs(messages, db, withLabel.jobber, withLabel.homeDepotGoLive === true);
       console.log(`[invoice-inbox] home-depot matched=${matched.matched} unmatched=${matched.unmatched} ambiguous=${matched.ambiguous}`);
       const pass = await logWouldLogRows(messages, db, withLabel);
-      console.log(`[invoice-inbox] logged=${pass.logged} skipped=${pass.skipped} uncertain=${pass.uncertain}`);
+      console.log(`[invoice-inbox] logged=${pass.logged} skipped=${pass.skipped} uncertain=${pass.uncertain} retry=${pass.retry}`);
     }
   } catch (err) {
     console.error('[invoice-inbox] scan failed', err);

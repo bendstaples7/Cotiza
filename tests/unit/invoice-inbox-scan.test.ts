@@ -8,7 +8,7 @@ import {
   matchHomeDepotJobs,
   type GmailInvoiceMessage,
 } from '../../worker/src/services/invoice-inbox-scan.js';
-import { EmailContextService, homeDepotReceiptLink } from '../../worker/src/services/email-context-service.js';
+import { EmailContextService, homeDepotReceiptLink, squareInvoiceLink } from '../../worker/src/services/email-context-service.js';
 import { EXPENSE_CREATE_QUERIES, logExpense } from '../../worker/src/services/jobber-expense-create.js';
 
 function msg(over: Partial<GmailInvoiceMessage> = {}): GmailInvoiceMessage {
@@ -599,6 +599,199 @@ describe('invoice inbox scan', () => {
     expect(addLabel).not.toHaveBeenCalled();
     expect(store.rows[0]).toMatchObject({ status: 'logged', jobber_expense_id: 'exp-new', reason: null });
     vi.restoreAllMocks();
+  });
+});
+
+describe('Square receipt link (card fae9e3e9 T9)', () => {
+  // The links of the Square "You paid an invoice!" email, with the token and ids replaced. Every link is wrapped in Square's click tracker.
+  const wrap = (target: string) => `https://a.squareupmessaging.com/CL0/${target}/1/010101a2a85c15f6-000000/abc=452`;
+  const PDF = 'https://squareup.com/invoices/attachments/download/pdf/invoice?token=aaa.bbb-ccc_ddd&inline=true';
+  const wrappedPdf = wrap('https:%2F%2Fsquareup.com%2Finvoices%2Fattachments%2Fdownload%2Fpdf%2Finvoice%3Ftoken=aaa.bbb-ccc_ddd%26inline=true');
+  const html = [
+    `<a href="${wrap('https:%2F%2Fapp.squareup.com%2Fpay-invoice%2Fseries%2Finvstmp:17a1%2Fupdate-payment')}" id="p-2">Update payment method</a>`,
+    `<a href="${wrappedPdf}" id="p-6">Download Invoice PDF</a>`,
+    `<a href="${wrap('https:%2F%2Fsquareup.com%2Ft%2Ff_referrals%2Fd_confirmation%2Fp_invoices%3Froute=signup')}">Get Started</a>`,
+    `<a href='${wrap('https:%2F%2Faccount.squareup.com%2Fmanage-cards-on-file%2F745e')}'>your card dashboard</a>`,
+    '<img alt="" src="http://a.squareupmessaging.com/CI0/010101a2a85c15f6-000000/fk6=452">',
+  ].join('\r\n');
+
+  it('picks the invoice PDF out of the four tracked links of a real Square paid-invoice email', () => {
+    expect(squareInvoiceLink(html)).toBe(PDF);
+  });
+
+  it('returns null when an email carries two different invoice links', () => {
+    const second = wrap('https:%2F%2Fsquareup.com%2Finvoices%2Fattachments%2Fdownload%2Fpdf%2Finvoice%3Ftoken=other');
+    expect(squareInvoiceLink(`${html}<a href="${second}">x</a>`)).toBeNull();
+  });
+
+  it('reads a direct Square invoice link', () => {
+    expect(squareInvoiceLink('<a href="https://squareup.com/invoices/1">View</a>')).toBe('https://squareup.com/invoices/1');
+  });
+
+  it('logs a real-shaped Square email once, with its amount, date and PDF link', async () => {
+    const quiet = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const store = db();
+    const log = vi.fn(async (..._args: unknown[]) => ({ outcome: 'created' as const, expenseId: 'exp-0099', verified: true }));
+    const service = {
+      fetchMailboxAddress: () => Promise.resolve('ben@gmail.com'),
+      fetchInvoiceMessages: () => Promise.resolve([msg({
+        id: 'm-square',
+        from: '20four7VA <messenger@messaging.squareup.com>',
+        subject: 'You paid an invoice! (#5511-R-0099)',
+        bodyText: 'Hello Pat Example,\r\n\r\nYou have paid invoice #5511-R-0099 from 20four7VA for $216.20.',
+        snippet: 'Pat Example paid invoice #5511-R-0099 Weekly Billing from 20four7VA. 20four7VA Invoice Paid $216.20 Charged to Visa 4242 on file on December 24, 2026 at 9:02 AM This invoice is part of a recurring',
+        attachmentNames: [],
+        receiptUrl: squareInvoiceLink(html),
+      })]),
+    };
+    const deps = liveDeps({ log });
+    await runInvoiceInboxScan(service, store as unknown as D1Database, deps);
+    await runInvoiceInboxScan(service, store as unknown as D1Database, deps);
+    quiet.mockRestore();
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls[0][4]).toMatchObject({ sourceKey: '20four7va|5511-r-0099', date: '2026-12-24', total: 216.2, receiptUrl: PDF });
+    expect(store.rows).toHaveLength(1);
+    expect(store.rows[0]).toMatchObject({ status: 'logged', jobber_expense_id: 'exp-0099' });
+  });
+});
+
+describe('one expense per invoice (card fae9e3e9 T10)', () => {
+  const service = (over: Partial<GmailInvoiceMessage> = {}) => ({
+    fetchMailboxAddress: () => Promise.resolve('ben@gmail.com'),
+    fetchInvoiceMessages: () => Promise.resolve([msg({ receiptUrl: SQUARE_LINK, ...over })]),
+  });
+  const page = (nodes: Array<Record<string, unknown>>) => ({ expenses: { edges: nodes.map((node) => ({ node })), pageInfo: { hasNextPage: false, endCursor: null } } });
+  /** Jobber stand-in: nothing in the date window, `byNumber` for the invoice-number search. */
+  const numberSearch = (byNumber: Array<Record<string, unknown>>) => ({
+    graphqlRequest: vi.fn(async (_query: string, vars: { searchTerm?: string | null }) => page(vars.searchTerm ? byNumber : [])),
+  });
+
+  it('asks Jobber only for the days around the invoice', async () => {
+    const quiet = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const j = jobber();
+    await runInvoiceInboxScan(service(), db() as unknown as D1Database, liveDeps({ jobber: j, log: vi.fn(async () => ({ outcome: 'created' as const, expenseId: 'e', verified: true })) }));
+    quiet.mockRestore();
+    const calls = j.graphqlRequest.mock.calls as unknown as Array<[string, unknown]>;
+    expect(calls[0][1]).toMatchObject({ searchTerm: null, filter: { date: { after: '2026-10-28T00:00:00.000Z', before: '2026-10-31T00:00:00.000Z' } } });
+    expect(calls[1][1]).toMatchObject({ searchTerm: '5511-R-0024', filter: null });
+  });
+
+  it('does not log an invoice whose number a hand entry of another day already names', async () => {
+    const quiet = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const store = db();
+    const log = vi.fn();
+    const j = numberSearch([{ id: 'exp-hand', title: 'Weekly 20Four7 VA', description: 'Paid October 20, 2026. 20four7VA invoice #5511-R-0024', total: 216.2, date: '2026-10-20T12:00:00Z' }]);
+    await runInvoiceInboxScan(service(), store as unknown as D1Database, liveDeps({ jobber: j as never, log }));
+    quiet.mockRestore();
+    expect(log).not.toHaveBeenCalled();
+    expect(store.rows[0]).toMatchObject({ status: 'skipped', reason: 'already in Jobber', jobber_expense_id: 'exp-hand' });
+  });
+
+  it('still logs when the search only returns a longer number or another vendor', async () => {
+    const quiet = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const store = db();
+    const log = vi.fn(async () => ({ outcome: 'created' as const, expenseId: 'exp-new', verified: true }));
+    const j = numberSearch([
+      { id: 'exp-longer', title: '20four7VA invoice #5511-R-00245', total: 216.2, date: '2026-09-01T12:00:00Z' },
+      { id: 'exp-other', title: 'Acme invoice #5511-R-0024', total: 99, date: '2026-09-01T12:00:00Z' },
+    ]);
+    await runInvoiceInboxScan(service(), store as unknown as D1Database, liveDeps({ jobber: j as never, log }));
+    quiet.mockRestore();
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(store.rows[0]).toMatchObject({ status: 'logged', jobber_expense_id: 'exp-new' });
+  });
+});
+
+describe('a failed try is tried again (card fae9e3e9 T11)', () => {
+  const service = (over: Partial<GmailInvoiceMessage> = {}) => ({
+    fetchMailboxAddress: () => Promise.resolve('ben@gmail.com'),
+    fetchInvoiceMessages: () => Promise.resolve([msg({ receiptUrl: SQUARE_LINK, ...over })]),
+  });
+
+  it('tries again on the next run when Jobber could not be checked, and logs once', async () => {
+    const quiet = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const store = db();
+    const log = vi.fn()
+      .mockResolvedValueOnce({ outcome: 'failed' as const, sourceKey: 'k', failure: { code: 'duplicate_check_failed', message: 'Could not check Jobber', detail: undefined } })
+      .mockResolvedValue({ outcome: 'created' as const, expenseId: 'exp-new', verified: true });
+    const deps = liveDeps({ log });
+    await runInvoiceInboxScan(service(), store as unknown as D1Database, deps);
+    expect(store.rows[0]).toMatchObject({ status: 'would_log', reason: 'retry: Could not check Jobber' });
+    await runInvoiceInboxScan(service(), store as unknown as D1Database, deps);
+    await runInvoiceInboxScan(service(), store as unknown as D1Database, deps);
+    quiet.mockRestore();
+    expect(log).toHaveBeenCalledTimes(2);
+    expect(store.rows[0]).toMatchObject({ status: 'logged', jobber_expense_id: 'exp-new' });
+  });
+
+  it('tries again when the expenses read throws', async () => {
+    const quiet = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const store = db();
+    const log = vi.fn();
+    const j = { graphqlRequest: vi.fn(async () => { throw new Error('jobber down'); }) };
+    await runInvoiceInboxScan(service(), store as unknown as D1Database, liveDeps({ jobber: j as never, log }));
+    quiet.mockRestore();
+    expect(log).not.toHaveBeenCalled();
+    expect(store.rows[0]).toMatchObject({ status: 'would_log', reason: 'retry: existing-expense check failed' });
+  });
+
+  it('picks up a row that was parked for a missing receipt link once the link is there', async () => {
+    const quiet = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const store = db();
+    const log = vi.fn(async () => ({ outcome: 'created' as const, expenseId: 'exp-new', verified: true }));
+    const deps = liveDeps({ log });
+    await runInvoiceInboxScan(service({ receiptUrl: null }), store as unknown as D1Database, deps);
+    expect(store.rows[0]).toMatchObject({ status: 'uncertain', reason: 'no receipt link in the email' });
+    await runInvoiceInboxScan(service(), store as unknown as D1Database, deps);
+    quiet.mockRestore();
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(store.rows[0]).toMatchObject({ status: 'logged', jobber_expense_id: 'exp-new' });
+  });
+});
+
+describe('known vendors only (card fae9e3e9 T12)', () => {
+  const run = async (message: GmailInvoiceMessage, log: ReturnType<typeof vi.fn>, over: Record<string, unknown> = {}) => {
+    const quiet = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const store = db();
+    await runInvoiceInboxScan(
+      { fetchMailboxAddress: () => Promise.resolve('ben@gmail.com'), fetchInvoiceMessages: () => Promise.resolve([message]) },
+      store as unknown as D1Database,
+      liveDeps({ log, ...over }),
+    );
+    quiet.mockRestore();
+    return store;
+  };
+
+  it('sends a paid invoice from a vendor that is not on the list to the review list and logs nothing', async () => {
+    const log = vi.fn();
+    const store = await run(msg({
+      from: 'Acme Cabinets Inc <messenger@messaging.squareup.com>',
+      subject: 'You paid an invoice! (#A1001)',
+      bodyText: 'Hello Pat Example,\r\n\r\nYou have paid invoice #A1001 from Acme Cabinets Inc for $1234.56.',
+      snippet: 'Pat Example paid invoice #A1001 Cabinets - Invoice A1001 from Acme Cabinets Inc. Acme Cabinets Inc Invoice Paid $1234.56 Paid with Visa 4242 on December 18, 2026 at 3:00 PM',
+      attachmentNames: [],
+      receiptUrl: SQUARE_LINK,
+    }), log);
+    expect(log).not.toHaveBeenCalled();
+    expect(store.rows[0]).toMatchObject({ status: 'uncertain', reason: 'vendor not on the auto-log list', amount: 1234.56, jobber_expense_id: null });
+  });
+
+  it('logs a 20four7VA invoice under the name of its latest earlier entry', async () => {
+    const entries = [
+      { id: 'e1', title: 'Old 20Four7 VA', total: 1, date: '2026-09-01T12:00:00Z' },
+      { id: 'e2', title: 'Weekly 20Four7 VA', total: 1, date: '2026-10-01T12:00:00Z' },
+    ];
+    const jobber = {
+      graphqlRequest: async (_query: string, vars: { searchTerm?: string | null }) => ({
+        expenses: { edges: (vars.searchTerm === '20four7VA' ? entries : []).map((node) => ({ node })), pageInfo: { hasNextPage: false, endCursor: null } },
+      }),
+    };
+    const log = vi.fn(async (..._args: unknown[]) => ({ outcome: 'created' as const, expenseId: 'exp-new', verified: true }));
+    const store = await run(msg({ receiptUrl: SQUARE_LINK }), log, { jobber });
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls[0][4]).toMatchObject({ title: 'Weekly 20Four7 VA', sourceKey: '20four7va|5511-r-0024', total: 216.2 });
+    expect((log.mock.calls[0][4] as { description: string }).description).toContain('5511-R-0024');
+    expect(store.rows[0]).toMatchObject({ status: 'logged' });
   });
 });
 

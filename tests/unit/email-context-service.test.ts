@@ -509,7 +509,7 @@ describe('EmailContextService', () => {
       );
       const messages = await service.fetchInvoiceMessages();
 
-      expect(messages[0].receiptUrl).toBe(link);
+      expect(messages[0].receiptUrl).toBe('https://squareup.com/invoices/1');
     });
 
     it('leaves receiptUrl null when the HTML carries two Square invoice links', async () => {
@@ -598,7 +598,7 @@ describe('EmailContextService', () => {
       );
       const messages = await service.fetchInvoiceMessages();
 
-      expect(messages[0].receiptUrl).toBe(link);
+      expect(messages[0].receiptUrl).toBe('https://squareup.com/invoices/1');
     });
 
     it('ignores a help link beside the Square invoice CTA', async () => {
@@ -642,7 +642,7 @@ describe('EmailContextService', () => {
       );
       const messages = await service.fetchInvoiceMessages();
 
-      expect(messages[0].receiptUrl).toBe(link);
+      expect(messages[0].receiptUrl).toBe('https://squareup.com/invoices/1');
     });
 
     it('caps a very large invoice body so one email cannot exhaust memory', async () => {
@@ -707,6 +707,26 @@ describe('EmailContextService', () => {
       const result = await service.addLabel('m1', 'Cotiza/Logged');
 
       expect(result).toEqual({ ok: false, reason: 'Gmail 500' });
+    });
+
+    it('adds the label and marks the message read in one change', async () => {
+      const tokenResponse = { access_token: 'test-access-token', expires_in: 3600, token_type: 'Bearer' };
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(tokenResponse) })
+        .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve({ labels: [{ id: 'L1', name: 'Cotiza/Logged' }] }) })
+        .mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({}) });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const service = new EmailContextService(
+        VALID_CREDENTIALS.clientId,
+        VALID_CREDENTIALS.clientSecret,
+        VALID_CREDENTIALS.refreshToken,
+      );
+      const result = await service.addLabel('m1', 'Cotiza/Logged');
+
+      expect(result).toEqual({ ok: true });
+      expect(String(fetchMock.mock.calls[2][0])).toContain('/messages/m1/modify');
+      expect(JSON.parse(fetchMock.mock.calls[2][1].body)).toEqual({ addLabelIds: ['L1'], removeLabelIds: ['UNREAD'] });
     });
   });
 });
