@@ -412,6 +412,45 @@ describe('connector_status tool', () => {
   });
 });
 
+describe('connector instructions', () => {
+  async function instructionsFor(scope: string) {
+    const db = createMockD1();
+    // One office-account lookup each for finance, receipts and expense logging.
+    configurePrepareResults(db, Array.from({ length: 3 }, () => ({ first: { email: 'office@chicago-reno.com' } })));
+    const response = await handleMcpPost(mcp('initialize'), {
+      directory: fakeDirectory({ ...principal, scope }),
+      read: new OpsAssistantRead({ graphqlRequest: vi.fn() }, createMockD1() as never),
+      db: db as never,
+      budget: new CallBudget(),
+    });
+    const body = readMcpJsonBody(await response.text()) as { result: { instructions: string } };
+    return body.result.instructions;
+  }
+
+  it('never say read-only or cannot create when every permission is granted', async () => {
+    const text = await instructionsFor('ops:read review:write finance:read quote:write expense:write lead:write expense:create');
+    expect(text).not.toMatch(/read-only|cannot create/i);
+    for (const tool of ['set_lead_info', 'create_quote', 'attach_expense_receipt', 'log_expense']) expect(text).toContain(tool);
+    expect(text).toContain('weekly payout report');
+    expect(text).toContain('only after Ben approves');
+  });
+
+  it('still say read-only when no write permission is granted', async () => {
+    for (const scope of ['ops:read', 'ops:read finance:read']) {
+      const text = await instructionsFor(scope);
+      expect(text).toMatch(/^Read-only access/);
+      expect(text).toContain('You cannot create, edit, send, or delete records.');
+    }
+  });
+
+  it('a sign-in that can only record reviews is told exactly that', async () => {
+    const text = await instructionsFor('ops:read review:write');
+    expect(text).not.toMatch(/read-only/i);
+    expect(text).toContain('You may append quote-review feedback');
+    expect(text).not.toContain('create_quote');
+  });
+});
+
 class MemoryDirectory implements AssistantDirectory {
   tokens = new Map<string, { id: string; userId: string; clientId: string; resource: string; kind: 'access' | 'refresh'; revoked: boolean }>();
   codes = new Map<string, { record: import('../../worker/src/services/assistant-access.js').AuthCodeRecord; used: boolean }>();
