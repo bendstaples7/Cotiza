@@ -21,10 +21,10 @@ vi.mock('../../worker/src/services/jobber-integration.js', () => ({
   openJobberIntegration: vi.fn().mockResolvedValue({ jobberIntegration: {} }),
 }));
 vi.mock('../../worker/src/services/ops-assistant-read.js', () => ({
-  OpsAssistantRead: vi.fn().mockImplementation(() => ({
+  OpsAssistantRead: vi.fn().mockImplementation(function () { return {
     listRequestQuotes: mocks.listRequestQuotes,
     readQuote: mocks.readQuote,
-  })),
+  }; }),
 }));
 vi.mock('../../worker/src/services/lead-quote-stage.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../worker/src/services/lead-quote-stage.js')>();

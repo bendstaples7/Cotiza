@@ -4,7 +4,7 @@ import { createMockD1, configurePrepareResults } from '../unit/helpers/mock-d1.j
 import type { MockD1Database } from '../unit/helpers/mock-d1.js';
 
 vi.mock('../../worker/src/services/auth-service.js', () => ({
-  AuthService: vi.fn().mockImplementation(() => ({
+  AuthService: vi.fn().mockImplementation(function () { return {
     verifySession: vi.fn().mockResolvedValue({
       id: 'user-a',
       email: 'test@chicago-reno.com',
@@ -12,7 +12,7 @@ vi.mock('../../worker/src/services/auth-service.js', () => ({
       createdAt: new Date('2025-01-01T00:00:00Z'),
       lastActiveAt: new Date('2025-01-01T00:00:00Z'),
     }),
-  })),
+  }; }),
 }));
 
 describe('assistant token admin routes', () => {

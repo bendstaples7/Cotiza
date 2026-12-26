@@ -18,14 +18,14 @@ vi.mock('../../worker/src/services/jobber-integration.js', () => ({
   openJobberIntegration: vi.fn().mockResolvedValue({ jobberIntegration: {} }),
 }));
 vi.mock('../../worker/src/services/ops-assistant-read.js', () => ({
-  OpsAssistantRead: vi.fn().mockImplementation(() => ({ readRequest: mocks.readRequest })),
+  OpsAssistantRead: vi.fn().mockImplementation(function () { return { readRequest: mocks.readRequest }; }),
 }));
 vi.mock('../../worker/src/services/phone-context-service.js', () => ({
-  PhoneContextService: vi.fn().mockImplementation((key: string) => ({ isAvailable: () => key.length > 0, sendText: mocks.sendText })),
+  PhoneContextService: vi.fn().mockImplementation(function (key: string) { return { isAvailable: () => key.length > 0, sendText: mocks.sendText }; }),
 }));
 vi.mock('../../worker/src/services/lead-contact-service.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../worker/src/services/lead-contact-service.js')>();
-  return { ...actual, LeadContactService: vi.fn().mockImplementation(() => ({ log: mocks.log })) };
+  return { ...actual, LeadContactService: vi.fn().mockImplementation(function () { return { log: mocks.log }; }) };
 });
 
 import leads from '../../worker/src/routes/leads.js';
