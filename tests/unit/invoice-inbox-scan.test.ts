@@ -795,6 +795,70 @@ describe('known vendors only (card fae9e3e9 T12)', () => {
   });
 });
 
+describe('both Home Depot email layouts (card f9e131f8 T11)', () => {
+  // Same layout as the two emails Home Depot sends; every value is made up.
+  const TILL_BODY = [
+    'Please keep this mail for your records. Thank you for shopping with The Home Depot',
+    'Thank you for your recent transaction at The Home Depot. We have provided a digital copy of your receipt below for your convenience.',
+    '1 EXAMPLE RD.', 'SPRINGFIELD IL. 62701 (555)555-0100', '1234 00002 56789 12/22/26 07:15 AM', 'SALE CASHIER PAT',
+    '012181818404 MASTERFLASH <A> 40.00', '0.25-5.75" ADJ PIPE FLASH MILL', '039923220363 FITTING <A> 5.00', '754826202604 DWV PIPE <A> 15.00',
+    'SUBTOTAL 60.00', 'SALES TAX 6.00', 'TOTAL $66.00', 'XXXXXXXXXXXX4242 VISA', 'USD$ 66.00', 'AUTH CODE 00000A/0000000 TA',
+    'PRO XTRA MEMBER STATEMENT', 'THIS RECEIPT PO/JOB NAME: 12 example st', '2026 PRO XTRA SPEND 12/21: $1,000.00',
+    '1234 12/22/26 07:15 AM', '1234 02 56789 12/22/2026 0000', 'RETURN POLICY DEFINITIONS', 'POLICY ID DAYS POLICY EXPIRES ON', 'A 1 90 03/22/2027',
+  ].join(' \n\n ');
+  const till = (over: Partial<GmailInvoiceMessage> = {}) => msg({
+    id: 'hd-till',
+    from: 'The Home Depot <HomeDepot@order.homedepot.com>',
+    subject: 'Your Electronic Receipt',
+    bodyText: `96 \r\n\n ${TILL_BODY}\n\n ${TILL_BODY}`,
+    snippet: 'Please keep this mail for your records. Thank you for shopping with The Home Depot The Home Depot Pro Logo',
+    attachmentNames: ['eReceipt.pdf'],
+    ...over,
+  });
+  const order = () => msg({
+    id: 'hd-order',
+    from: 'The Home Depot <HomeDepot@order.homedepot.com>',
+    subject: 'Hi Pat, your Home Depot receipt for # H1111-222222 is here',
+    bodyText: 'Hi Pat, \r\n\n Thank you for your recent transaction at The Home Depot. Please find attached your Home Depot receipt for order # H1111-222222.\r\n\n We look forward to seeing you again soon.\n\n For any questions, please contact the store at\r\n\n 555-555-0101 during regular business hours.\r\n\n &copy; 2026 Home Depot Product Authority, LLC.',
+    snippet: 'The Home Depot Download our app Hi Pat, Thank you for your recent transaction at The Home Depot. Please find attached your Home Depot receipt for order # H1111-222222.',
+    attachmentNames: ['H1111-222222 Receipt.pdf'],
+  });
+
+  it('both layouts are recognised as receipts', () => {
+    expect(classifyInvoiceMessage(till())).toBe(true);
+    expect(classifyInvoiceMessage(order())).toBe(true);
+  });
+
+  it('reads the till e-receipt: number from the till line, day, total and job name', () => {
+    const draft = draftFromMessage(till());
+    expect([draft.vendor, draft.invoiceNumber, draft.amount, draft.expenseDate, draft.jobName]).toEqual([
+      'Home Depot', '1234-00002-56789', 66.00, '2026-12-22', '12 example st',
+    ]);
+    expect(invoiceDedupeKey(draft.vendor, draft.invoiceNumber, draft.amount, draft.expenseDate)).toBe('home depot|1234-00002-56789');
+  });
+
+  it('does not take the subtotal, the card line or the yearly spend as the total', () => {
+    expect(draftFromMessage(till()).amount).toBe(66.00);
+  });
+
+  it('leaves the day empty when the till line carries an impossible day', () => {
+    const draft = draftFromMessage(till({ bodyText: TILL_BODY.replace('56789 12/22/26', '56789 13/45/26') }));
+    expect(draft.expenseDate).toBeNull();
+  });
+
+  it('an order receipt whose details are only in the PDF keeps its number and says where the rest is', () => {
+    const draft = draftFromMessage(order());
+    expect([draft.invoiceNumber, draft.amount, draft.expenseDate, draft.jobName, draft.status]).toEqual(['H1111-222222', null, null, null, 'uncertain']);
+    expect(draft.reason).toBe('home depot receipt: details are in the attached PDF');
+  });
+
+  it('the same till receipt seen twice makes one row to log and one skipped', async () => {
+    const store = db();
+    await scanInvoiceInbox({ messages: [till(), till({ id: 'hd-till-again' })], db: store as unknown as D1Database });
+    expect(store.rows.map((row) => row.status)).toEqual(['uncertain', 'skipped']);
+  });
+});
+
 describe('Home Depot receipts (card f9e131f8 T3)', () => {
   const receipt = (over: Partial<GmailInvoiceMessage> = {}) =>
     msg({

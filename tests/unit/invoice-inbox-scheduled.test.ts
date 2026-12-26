@@ -65,4 +65,43 @@ describe('invoice inbox scheduled pass', () => {
     expect(INVOICE_INBOX_CRON).toBe('0 */4 * * *');
     expect(scan).not.toHaveBeenCalled();
   });
+
+  const run = async (extra: Record<string, string>) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const env = {
+      DB: {},
+      R2_BUCKET: { list: vi.fn(async () => ({ objects: [], truncated: false })) },
+      GMAIL_CLIENT_ID: 'id',
+      GMAIL_CLIENT_SECRET: 'secret',
+      GMAIL_REFRESH_TOKEN: 'refresh',
+      ...extra,
+    } as never;
+    const waitUntil = vi.fn();
+    await worker.scheduled({ cron: INVOICE_INBOX_CRON } as never, env, { waitUntil } as never);
+    await Promise.all(waitUntil.mock.calls.map((call) => call[0]));
+  };
+
+  it('scans one mailbox when only the first key is set', async () => {
+    await run({});
+    expect(scan).toHaveBeenCalledTimes(1);
+  });
+
+  it('scans the office mailbox too when its key is set, each with its own Gmail service', async () => {
+    await run({ GMAIL_REFRESH_TOKEN_OFFICE: 'office-refresh' });
+    expect(scan).toHaveBeenCalledTimes(2);
+    const calls = scan.mock.calls as unknown as unknown[][];
+    expect(calls[0][0]).not.toBe(calls[1][0]);
+  });
+
+  it('ignores a blank office key', async () => {
+    await run({ GMAIL_REFRESH_TOKEN_OFFICE: '  ' });
+    expect(scan).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to a dry run of every mailbox when the go-live Jobber setup throws', async () => {
+    await run({ GMAIL_REFRESH_TOKEN_OFFICE: 'office-refresh', INVOICE_INBOX_GO_LIVE: 'true' });
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(scan).toHaveBeenCalledTimes(2);
+    expect((scan.mock.calls as unknown as unknown[][]).every((call) => call.length === 2)).toBe(true);
+  });
 });

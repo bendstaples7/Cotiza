@@ -209,13 +209,21 @@ export default {
       env.GMAIL_CLIENT_SECRET?.trim() &&
       env.GMAIL_REFRESH_TOKEN?.trim()
     ) {
-      const service = new EmailContextService(env.GMAIL_CLIENT_ID, env.GMAIL_CLIENT_SECRET, env.GMAIL_REFRESH_TOKEN);
+      // One scan per mailbox key: vendor invoices and Home Depot receipts arrive in
+      // different mailboxes (card f9e131f8 T10). One after another, so Jobber is never asked twice at once.
+      const services = [env.GMAIL_REFRESH_TOKEN, env.GMAIL_REFRESH_TOKEN_OFFICE]
+        .filter((token): token is string => Boolean(token?.trim()))
+        .map((token) => new EmailContextService(env.GMAIL_CLIENT_ID, env.GMAIL_CLIENT_SECRET, token));
+      const dryRun = async () => {
+        for (const service of services) await runInvoiceInboxScan(service, env.DB);
+      };
       if (env.INVOICE_INBOX_GO_LIVE === 'true') {
         ctx.waitUntil((async () => {
+          let live: Parameters<typeof runInvoiceInboxScan>[2];
           try {
             const { openJobberIntegration } = await import('./services/jobber-integration.js');
             const { jobberIntegration } = await openJobberIntegration(env.DB, env);
-            await runInvoiceInboxScan(service, env.DB, {
+            live = {
               jobber: jobberIntegration,
               target: {
                 bucket: env.R2_BUCKET,
@@ -224,14 +232,16 @@ export default {
               userId: 'invoice-inbox',
               // Home Depot logging stays dry-run until HOME_DEPOT_GO_LIVE is 'true' (card f9e131f8 T5).
               homeDepotGoLive: (env as unknown as { HOME_DEPOT_GO_LIVE?: string }).HOME_DEPOT_GO_LIVE === 'true',
-            });
+            };
           } catch (err) {
             console.error('[invoice-inbox] go-live setup failed, staying dry-run', err);
-            await runInvoiceInboxScan(service, env.DB);
+            await dryRun();
+            return;
           }
+          for (const service of services) await runInvoiceInboxScan(service, env.DB, live);
         })());
       } else {
-        ctx.waitUntil(runInvoiceInboxScan(service, env.DB));
+        ctx.waitUntil(dryRun());
       }
     }
     if (event.cron === JOBBER_SESSION_KEEPALIVE_CRON) {

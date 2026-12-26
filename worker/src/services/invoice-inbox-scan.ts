@@ -171,7 +171,10 @@ export function draftFromMessage(message: GmailInvoiceMessage): {
 function draftFromHomeDepot(message: GmailInvoiceMessage, text: string) {
   // The captured token must contain a digit, so "Order Total" is never read as an order number.
   const orderMatch = text.match(/\b(?:order|receipt|invoice)\s*#?\s*([A-Za-z0-9-]*\d[A-Za-z0-9-]{2,})/i);
-  const invoiceNumber = orderMatch ? orderMatch[1].toUpperCase() : null;
+  // A till e-receipt has no order number: its store, register and transaction numbers name it,
+  // printed on one line with the day as MM/DD/YY ("1234 00002 56789 12/22/26").
+  const till = text.match(/\b(\d{4})\s+(\d{5})\s+(\d{5})\s+(\d{2})\/(\d{2})\/(\d{2})\b/);
+  const invoiceNumber = orderMatch ? orderMatch[1].toUpperCase() : till ? `${till[1]}-${till[2]}-${till[3]}` : null;
   const totals = [...text.matchAll(/\b(?:order\s+total|total|amount)\b[^$]{0,40}\$\s?([0-9][0-9,]*\.[0-9]{2})/gi)]
     .map((match) => Math.round(parseFloat(match[1].replace(/,/g, '')) * 100) / 100);
   const distinctTotals = [...new Set(totals)];
@@ -191,6 +194,11 @@ function draftFromHomeDepot(message: GmailInvoiceMessage, text: string) {
         expenseDate = named.toISOString().slice(0, 10);
       }
     }
+  } else if (till) {
+    // Only the day on the till line counts; other MM/DD/YY text (return policy dates) is not the purchase day.
+    const day = `20${till[6]}-${till[4]}-${till[5]}`;
+    const parsed = new Date(`${day}T12:00:00Z`);
+    expenseDate = !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === day ? day : null;
   }
 
   // Word end + a required ':' or '#' so "points", "power tools" or "Pro Xtra" are not a PO/job name.
@@ -209,7 +217,7 @@ function draftFromHomeDepot(message: GmailInvoiceMessage, text: string) {
     jobName,
     // T2 is dry-run: job matching and the Jobber write land in T4.
     status: 'uncertain' as const,
-    reason: 'home depot receipt: job match pending',
+    reason: amount === null && attachmentName ? 'home depot receipt: details are in the attached PDF' : 'home depot receipt: job match pending',
   };
 }
 
