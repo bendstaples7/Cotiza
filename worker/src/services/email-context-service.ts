@@ -416,9 +416,10 @@ export class EmailContextService {
     if (!accessToken) throw new Error('Gmail token refresh failed');
     // Home Depot gets its own query: promos whose subject merely contains "order" would otherwise
     // fill the shared result cap and displace real receipts (card f9e131f8 T3).
+    // Each side needs its own brackets: Gmail binds OR to the single words next to it.
     const invoiceList = await this.apiFetch<GmailListResponse>(
       accessToken,
-      '/messages?q=' + encodeURIComponent('newer_than:2d (has:attachment filename:pdf OR from:messaging.squareup.com subject:"You paid an invoice")') + '&maxResults=' + limit,
+      '/messages?q=' + encodeURIComponent('newer_than:2d ((has:attachment filename:pdf) OR (from:messaging.squareup.com subject:"You paid an invoice"))') + '&maxResults=' + limit,
     );
     if (this.lastReadFailed) throw new Error('Gmail invoice list read failed');
     const homeDepotList = await this.apiFetch<GmailListResponse>(
