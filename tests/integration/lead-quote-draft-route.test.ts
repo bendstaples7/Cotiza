@@ -23,7 +23,7 @@ vi.mock('../../worker/src/middleware/session.js', () => ({
 vi.mock('../../worker/src/routes/quotes.js', () => ({ generateQuoteDraft: mocks.generateQuoteDraft }));
 vi.mock('../../worker/src/services/lead-info-service.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../worker/src/services/lead-info-service.js')>();
-  return { ...actual, LeadInfoService: vi.fn().mockImplementation(() => ({ list: mocks.list })) };
+  return { ...actual, LeadInfoService: vi.fn().mockImplementation(function () { return { list: mocks.list }; }) };
 });
 vi.mock('../../worker/src/services/lead-quote-draft.js', () => ({
   buildCustomerNote: (narrative: string | null | undefined, assumptions: string[]) =>
@@ -32,7 +32,7 @@ vi.mock('../../worker/src/services/lead-quote-draft.js', () => ({
     assumptions.map((a) => ({ kind: 'assumption_conflict', detail: `conflict: ${a}` })),
 }));
 vi.mock('../../worker/src/services/activity-log-service.js', () => ({
-  ActivityLogService: vi.fn().mockImplementation(() => ({ log: mocks.log })),
+  ActivityLogService: vi.fn().mockImplementation(function () { return { log: mocks.log }; }),
 }));
 
 import leads from '../../worker/src/routes/leads.js';

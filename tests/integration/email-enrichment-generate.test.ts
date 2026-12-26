@@ -15,7 +15,7 @@ const mockManualGetById = vi.hoisted(() => vi.fn());
 const mockDraftSave = vi.hoisted(() => vi.fn());
 
 vi.mock('../../worker/src/services/auth-service.js', () => ({
-  AuthService: vi.fn().mockImplementation(() => ({
+  AuthService: vi.fn().mockImplementation(function () { return {
     verifySession: vi.fn().mockResolvedValue({
       id: 'user-test-001',
       email: 'test@chicago-reno.com',
@@ -23,44 +23,44 @@ vi.mock('../../worker/src/services/auth-service.js', () => ({
       createdAt: new Date('2025-01-01T00:00:00Z'),
       lastActiveAt: new Date('2025-01-01T00:00:00Z'),
     }),
-  })),
+  }; }),
 }));
 
 vi.mock('../../worker/src/services/email-context-service.js', () => ({
-  EmailContextService: vi.fn().mockImplementation(() => ({
+  EmailContextService: vi.fn().mockImplementation(function () { return {
     isAvailable: () => true,
     fetchContext: mockFetchContext,
-  })),
+  }; }),
 }));
 
 vi.mock('../../worker/src/services/quote-engine.js', () => ({
-  QuoteEngine: vi.fn().mockImplementation(() => ({
+  QuoteEngine: vi.fn().mockImplementation(function () { return {
     generateQuote: mockGenerateQuote,
-  })),
+  }; }),
 }));
 
 vi.mock('../../worker/src/services/manual-request-service.js', () => ({
-  ManualRequestService: vi.fn().mockImplementation(() => ({
+  ManualRequestService: vi.fn().mockImplementation(function () { return {
     getById: mockManualGetById,
-  })),
+  }; }),
 }));
 
 vi.mock('../../worker/src/services/quote-draft-service.js', () => ({
-  QuoteDraftService: vi.fn().mockImplementation(() => ({
+  QuoteDraftService: vi.fn().mockImplementation(function () { return {
     save: mockDraftSave,
-  })),
+  }; }),
 }));
 
 vi.mock('../../worker/src/services/rules-service.js', () => ({
-  RulesService: vi.fn().mockImplementation(() => ({
+  RulesService: vi.fn().mockImplementation(function () { return {
     getActiveStructuredRules: vi.fn().mockResolvedValue([]),
-  })),
+  }; }),
 }));
 
 vi.mock('../../worker/src/services/user-settings-service.js', () => ({
-  UserSettingsService: vi.fn().mockImplementation(() => ({
+  UserSettingsService: vi.fn().mockImplementation(function () { return {
     getSettings: vi.fn().mockResolvedValue({ materialPriceMode: false }),
-  })),
+  }; }),
 }));
 
 const TEST_USER: User = {

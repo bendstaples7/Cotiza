@@ -15,7 +15,7 @@ import reviewsApp from '../../worker/src/routes/reviews.js';
 // Mock AuthService so sessionMiddleware passes without a real DB session lookup.
 // verifySession returns TEST_USER for any non-empty token.
 vi.mock('../../worker/src/services/auth-service.js', () => ({
-  AuthService: vi.fn().mockImplementation(() => ({
+  AuthService: vi.fn().mockImplementation(function () { return {
     verifySession: vi.fn().mockResolvedValue({
       id: 'user-test-001',
       email: 'test@chicago-reno.com',
@@ -23,31 +23,31 @@ vi.mock('../../worker/src/services/auth-service.js', () => ({
       createdAt: new Date('2025-01-01T00:00:00Z'),
       lastActiveAt: new Date('2025-01-01T00:00:00Z'),
     }),
-  })),
+  }; }),
 }));
 
 // Mock JobberIntegration and JobberTokenStore so the /push route works in tests
 // without real Jobber credentials.
 vi.mock('../../worker/src/services/jobber-integration.js', () => ({
-  JobberIntegration: vi.fn().mockImplementation(() => ({
+  JobberIntegration: vi.fn().mockImplementation(function () { return {
     loadPersistedTokens: vi.fn().mockResolvedValue(undefined),
-  })),
+  }; }),
 }));
 
 vi.mock('../../worker/src/services/jobber-token-store.js', () => ({
-  JobberTokenStore: vi.fn().mockImplementation(() => ({})),
+  JobberTokenStore: vi.fn().mockImplementation(function () { return {}; }),
 }));
 
 // Mock JobberQuotePushService so the /push route returns stub Jobber IDs
 // without making real API calls.
 vi.mock('../../worker/src/services/jobber-quote-push-service.js', () => ({
-  JobberQuotePushService: vi.fn().mockImplementation(() => ({
+  JobberQuotePushService: vi.fn().mockImplementation(function () { return {
     pushToJobber: vi.fn().mockResolvedValue({
       jobberQuoteId: 'jobber-quote-id-stub',
       jobberQuoteNumber: 'Q-9999',
       jobberQuoteWebUri: 'https://app.getjobber.com/quotes/stub',
     }),
-  })),
+  }; }),
 }));
 
 const TEST_USER: User = {

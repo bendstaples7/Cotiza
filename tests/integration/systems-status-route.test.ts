@@ -9,7 +9,7 @@ const syncProductCatalog = vi.hoisted(() => vi.fn().mockResolvedValue(undefined)
 const webSessionStatus = vi.hoisted(() => vi.fn());
 
 vi.mock('../../worker/src/services/auth-service.js', () => ({
-  AuthService: vi.fn().mockImplementation(() => ({
+  AuthService: vi.fn().mockImplementation(function () { return {
     verifySession: vi.fn().mockResolvedValue({
       id: 'user-test-001',
       email: 'test@chicago-reno.com',
@@ -17,7 +17,7 @@ vi.mock('../../worker/src/services/auth-service.js', () => ({
       createdAt: new Date('2025-01-01T00:00:00Z'),
       lastActiveAt: new Date('2025-01-01T00:00:00Z'),
     }),
-  })),
+  }; }),
 }));
 
 vi.mock('../../worker/src/services/jobber-integration.js', () => ({
@@ -27,9 +27,9 @@ vi.mock('../../worker/src/services/jobber-integration.js', () => ({
 }));
 
 vi.mock('../../worker/src/services/jobber-web-session.js', () => ({
-  JobberWebSession: vi.fn().mockImplementation(() => ({
+  JobberWebSession: vi.fn().mockImplementation(function () { return {
     getStatus: webSessionStatus,
-  })),
+  }; }),
 }));
 
 describe('GET /api/systems/status', () => {
