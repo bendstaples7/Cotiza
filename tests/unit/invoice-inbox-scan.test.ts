@@ -8,7 +8,7 @@ import {
   matchHomeDepotJobs,
   type GmailInvoiceMessage,
 } from '../../worker/src/services/invoice-inbox-scan.js';
-import { EmailContextService, homeDepotReceiptLink, squareInvoiceLink } from '../../worker/src/services/email-context-service.js';
+import { EmailContextService, squareInvoiceLink } from '../../worker/src/services/email-context-service.js';
 import { EXPENSE_CREATE_QUERIES, logExpense } from '../../worker/src/services/jobber-expense-create.js';
 
 function msg(over: Partial<GmailInvoiceMessage> = {}): GmailInvoiceMessage {
@@ -832,9 +832,9 @@ describe('both Home Depot email layouts (card f9e131f8 T11)', () => {
   it('reads the till e-receipt: number from the till line, day, total and job name', () => {
     const draft = draftFromMessage(till());
     expect([draft.vendor, draft.invoiceNumber, draft.amount, draft.expenseDate, draft.jobName]).toEqual([
-      'Home Depot', '1234-00002-56789', 66.00, '2026-12-22', '12 example st',
+      'Home Depot', '1234 00002 56789', 66.00, '2026-12-22', '12 example st',
     ]);
-    expect(invoiceDedupeKey(draft.vendor, draft.invoiceNumber, draft.amount, draft.expenseDate)).toBe('home depot|1234-00002-56789');
+    expect(invoiceDedupeKey(draft.vendor, draft.invoiceNumber, draft.amount, draft.expenseDate)).toBe('home depot|1234 00002 56789');
   });
 
   it('does not take the subtotal, the card line or the yearly spend as the total', () => {
@@ -846,10 +846,32 @@ describe('both Home Depot email layouts (card f9e131f8 T11)', () => {
     expect(draft.expenseDate).toBeNull();
   });
 
-  it('an order receipt whose details are only in the PDF keeps its number and says where the rest is', () => {
+  it('an order receipt whose PDF could not be read keeps its number and says so', () => {
     const draft = draftFromMessage(order());
     expect([draft.invoiceNumber, draft.amount, draft.expenseDate, draft.jobName, draft.status]).toEqual(['H1111-222222', null, null, null, 'uncertain']);
-    expect(draft.reason).toBe('home depot receipt: details are in the attached PDF');
+    expect(draft.reason).toBe('home depot receipt: the PDF gave no total');
+  });
+
+  // The text the PDF reader gives for an order receipt; the job name stands before its label.
+  const ORDER_PDF = [
+    'Customer Receipt', '12/22/2026, 8:07 AM CST', 'Sales Person AAA111 Store Phone # (555) 555-0101', '| We reserve the right to limit the quantities of merchandise sold to customers.Page 1 of 1',
+    'Order # H1111-222222', 'Receipt # TBD after payment is processed', '12 N Example StPO / Job Name', 'Carryout', '# Item Description Model # SKU # Unit Price Qty Subtotal',
+    '01 Example Stud 2 in. x 4 in. N/A 111111 $3.00 / each 20 $60.00', 'DISCOUNT $1.00 OFF EACH', 'Subtotal $60.00', 'Discounts -$1.00', 'Sales Tax $6.00', 'Order Total $65.00', 'Balance Due $0.00',
+    'Payment Method', '12/22/2026', '9:07 AM EST Visa 4242 Charged $65.00',
+  ].join('\n');
+
+  it('reads the total, day and job name of an order receipt from its PDF', () => {
+    const draft = draftFromMessage({ ...order(), pdfText: ORDER_PDF });
+    expect([draft.invoiceNumber, draft.amount, draft.expenseDate, draft.jobName]).toEqual(['H1111-222222', 65.00, '2026-12-22', '12 N Example St']);
+  });
+
+  it('leaves the job name empty when the order receipt carries none', () => {
+    expect(draftFromMessage({ ...order(), pdfText: ORDER_PDF.replace('12 N Example St', '') }).jobName).toBeNull();
+  });
+
+  it('does not read a refund as an expense', () => {
+    expect(draftFromMessage({ ...order(), pdfText: ORDER_PDF.replace('Order Total $65.00', 'Order Total -$65.00') }).amount).toBeNull();
+    expect(draftFromMessage(till({ bodyText: TILL_BODY.replace('TOTAL $66.00', 'TOTAL -$66.00') })).amount).toBeNull();
   });
 
   it('the same till receipt seen twice makes one row to log and one skipped', async () => {
@@ -1029,6 +1051,28 @@ describe('Home Depot job matching (card f9e131f8 T4)', () => {
     expect(store.rows[0]).toMatchObject({ status: 'uncertain', reason: 'home depot receipt: no matching job' });
   });
 
+  const atStreet = (id: string, street1: string, title = 'Example Renovation') => ({ id, title, jobStatus: 'late', property: { address: { street1, city: 'Springfield', province: 'IL', postalCode: '62701' } } });
+  const matchTyped = async (typed: string, jobs: Array<Record<string, unknown>>) => {
+    const store = db();
+    seed(store, { job_name: typed });
+    await matchHomeDepotJobs([receipt()], store as unknown as D1Database, jobber([], jobs) as never);
+    return store.rows[0].jobber_job_id ?? store.rows[0].reason;
+  };
+
+  it.each(['4123 n kedzie', '4123 N. Kedzie Ave', '4123 North Kedzie', '4123nkedzie'])('finds the job by its street line when "%s" is typed', async (typed) => {
+    expect(await matchTyped(typed, [atStreet('job-1', '4123 North Kedzie Ave'), atStreet('job-2', '900 W Example St')])).toBe('job-1');
+  });
+
+  it.each(['4123 n kedz', '4123 n kedzei', '4123', '4123 n', '123 n kedzie', 'home'])('leaves "%s" for review', async (typed) => {
+    expect(await matchTyped(typed, [atStreet('job-1', '4123 North Kedzie Ave')])).toBe('home depot receipt: no matching job');
+  });
+
+  it('two jobs at one address go to review, a change order does not count as a second job', async () => {
+    const job = atStreet('job-1', '4123 N Kedzie Ave');
+    expect(await matchTyped('4123 n kedzie', [job, atStreet('job-2', '4123 N Kedzie Ave')])).toBe('home depot receipt: several matching jobs');
+    expect(await matchTyped('4123 n kedzie', [atStreet('job-2', '4123 N Kedzie Ave', 'CO: Extra Work'), job])).toBe('job-1');
+  });
+
   it('keeps a matched Home Depot row uncertain when amount, date or dedupe key is missing', async () => {
     const store = db();
     seed(store, { amount: null });
@@ -1039,125 +1083,64 @@ describe('Home Depot job matching (card f9e131f8 T4)', () => {
   });
 });
 
-describe('Home Depot receipt logging (card f9e131f8 T8)', () => {
-  const HD_LINK = 'https://www.homedepot.com/order/view/W12345678';
+describe('Home Depot receipt logging (card f9e131f8 T13)', () => {
+  const PDF = new TextEncoder().encode('%PDF-1.4 receipt');
   const receipt = (over: Partial<GmailInvoiceMessage> = {}) =>
     msg({
       from: 'Home Depot <HomeDepot@email.homedepot.com>',
       subject: 'Your Home Depot receipt for order #W12345678',
       bodyText: 'Order Total $143.27\nPlaced on November 20, 2026\nJob Name: 4123 N Kedzie',
-      attachmentNames: [],
-      receiptUrl: HD_LINK,
+      attachmentNames: ['receipt.pdf'],
+      pdf: PDF,
       ...over,
     });
-
-  it('reads the one Home Depot link from an email body', () => {
-    expect(homeDepotReceiptLink(`<a href="${HD_LINK}">receipt</a>`)).toBe(HD_LINK);
-    expect(homeDepotReceiptLink('no link here')).toBeNull();
-    // Tracking parameters are dropped, so the same order link twice is still one link.
-    expect(homeDepotReceiptLink(`${HD_LINK} ${HD_LINK}?x=1`)).toBe(HD_LINK);
-    expect(homeDepotReceiptLink(HD_LINK.replace('https', 'http'))).toBeNull();
-  });
-
-  it('a matched Home Depot receipt with only an HTML link is logged once with the link in the description', async () => {
+  const run = async (message: GmailInvoiceMessage, byNumber: Array<Record<string, unknown>> = []) => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     const store = db();
-    const j = jobber([], [{ id: 'job-1', title: '4123 N Kedzie', jobStatus: 'active' }]);
-    const log = vi.fn()
-      .mockResolvedValueOnce({ outcome: 'failed' as const, failure: { code: 'receipt_unavailable', message: 'not a PDF', detail: 'not_a_pdf' } })
-      .mockResolvedValueOnce({ outcome: 'created' as const, expenseId: 'exp-hd', verified: true });
+    const none = jobber([], [{ id: 'job-1', title: '4123 N Kedzie', jobStatus: 'active' }]);
+    const j = { graphqlRequest: vi.fn(async (query: string, vars?: { searchTerm?: string | null }) => (vars?.searchTerm ? { expenses: { edges: byNumber.map((node) => ({ node })) } } : none.graphqlRequest(query))) };
+    const log = vi.fn(async () => ({ outcome: 'created' as const, expenseId: 'exp-hd', verified: true }));
     await runInvoiceInboxScan(
-      { fetchMailboxAddress: () => Promise.resolve('b@x.com'), fetchInvoiceMessages: () => Promise.resolve([receipt()]) },
+      { fetchMailboxAddress: () => Promise.resolve('b@x.com'), fetchInvoiceMessages: () => Promise.resolve([message]) },
       store as unknown as D1Database,
-      liveDeps({ jobber: j, log, homeDepotGoLive: true }),
+      liveDeps({ jobber: j as never, log, homeDepotGoLive: true }),
     );
-    expect(log).toHaveBeenCalledTimes(2);
-    const retry = log.mock.calls[1][4] as { noReceipt?: boolean; description: string };
-    expect(retry.noReceipt).toBe(true);
-    expect(retry.description).toContain('W12345678');
-    expect(retry.description).toContain(HD_LINK);
-    expect(store.rows[0]).toMatchObject({ status: 'logged', reason: 'no PDF receipt; link in description', jobber_expense_id: 'exp-hd' });
     vi.restoreAllMocks();
+    return { log, row: store.rows[0] };
+  };
+
+  it('logs a matched receipt once with the PDF of the email and the title the team uses', async () => {
+    const { log, row } = await run(receipt());
+    expect(log).toHaveBeenCalledTimes(1);
+    const call = log.mock.calls[0] as unknown[];
+    expect(call[4]).toMatchObject({ title: '4123 N Kedzie - Home Depot - W12345678', total: 143.27, date: '2026-11-20', jobId: 'job-1' });
+    expect(call[5]).toBe(PDF);
+    expect(row).toMatchObject({ status: 'logged', reason: null, jobber_expense_id: 'exp-hd' });
   });
 
-  it('a Home Depot receipt with no receipt link stays uncertain', async () => {
-    vi.spyOn(console, 'log').mockImplementation(() => {});
-    const store = db();
-    const j = jobber([], [{ id: 'job-1', title: '4123 N Kedzie', jobStatus: 'active' }]);
-    const log = vi.fn();
-    await runInvoiceInboxScan(
-      { fetchMailboxAddress: () => Promise.resolve('b@x.com'), fetchInvoiceMessages: () => Promise.resolve([receipt({ receiptUrl: null })]) },
-      store as unknown as D1Database,
-      liveDeps({ jobber: j, log, homeDepotGoLive: true }),
-    );
-    vi.restoreAllMocks();
+  it('skips a receipt the team already entered under its number on another day', async () => {
+    const { log, row } = await run(receipt(), [{ id: 'hand-1', title: 'Kedzie - Home Depot - W12345678', total: 143.27, date: '2026-11-27T12:00:00Z' }]);
     expect(log).not.toHaveBeenCalled();
-    expect(store.rows[0]).toMatchObject({ status: 'uncertain' });
+    expect(row).toMatchObject({ status: 'skipped', reason: 'already in Jobber', jobber_expense_id: 'hand-1' });
   });
 
-  it('logExpense with no receipt file creates one expense with the link in the description and no attachment', async () => {
-    const rows = new Map<string, { status: string; jobber_expense_id: string | null }>();
-    const db = {
-      prepare(sql: string) {
-        return {
-          bind(...args: unknown[]) {
-            return {
-              async run() {
-                const key = (sql.includes('UPDATE') ? args[2] : args[0]) as string;
-                if (sql.includes('INSERT')) {
-                  if (rows.has(key)) return { meta: { changes: 0 } };
-                  rows.set(key, { status: 'pending', jobber_expense_id: null });
-                  return { meta: { changes: 1 } };
-                }
-                if (sql.includes('DELETE')) { rows.delete(key); return { meta: { changes: 1 } }; }
-                if (sql.includes('UPDATE')) { const r = rows.get(key); if (r) Object.assign(r, { status: args[0], jobber_expense_id: args[1] }); return { meta: { changes: 1 } }; }
-                throw new Error(sql);
-              },
-              async first() { return rows.get(args[0] as string) ?? null; },
-            };
-          },
-        };
-      },
-    };
-    const title = 'Home Depot W12345678';
-    const description = `Home Depot order #W12345678 (hd-w12345678) receipt: ${HD_LINK}`;
-    const create = { expenseCreate: { expense: { id: 'exp-hd', title, total: 143.27, date: '2026-11-20T12:00:00Z' }, userErrors: [] } };
-    const j = {
-      graphqlRequest: vi.fn(async (query: string, vars?: Record<string, unknown>) => {
-        if (query === EXPENSE_CREATE_QUERIES.EXPENSES_QUERY) return { expenses: { edges: [] } };
-        if (query === EXPENSE_CREATE_QUERIES.EXPENSE_CREATE) return create;
-        if (query === EXPENSE_CREATE_QUERIES.EXPENSE_QUERY) return { expense: { id: vars?.id, title, total: 143.27, date: '2026-11-20T12:00:00Z' } };
-        throw new Error('unexpected query');
-      }),
-    };
-    const fetchReceipt = vi.fn();
-    const r = await logExpense(
-      j as never,
-      db as never,
-      { bucket: {} as never, origin: 'https://cotiza.test' },
-      'u',
-      { sourceKey: 'hd-w12345678', title, description, date: '2026-11-20', total: 143.27, noReceipt: true },
-      fetchReceipt as never,
-    );
-    expect(r).toMatchObject({ outcome: 'created', expenseId: 'exp-hd', verified: true });
-    const creates = j.graphqlRequest.mock.calls.filter(([q]) => q === EXPENSE_CREATE_QUERIES.EXPENSE_CREATE);
-    expect(creates).toHaveLength(1);
-    const input = (creates[0][1] as { input: Record<string, unknown> }).input;
-    expect('receiptUrl' in input).toBe(false);
-    expect(input.description).toContain(HD_LINK);
-    expect(fetchReceipt).not.toHaveBeenCalled();
+  it('a Home Depot receipt with no PDF stays uncertain', async () => {
+    const { log, row } = await run(receipt({ pdf: null }));
+    expect(log).not.toHaveBeenCalled();
+    expect(row).toMatchObject({ status: 'uncertain' });
   });
 });
 
-describe('Home Depot job linking and dry run (card f9e131f8 T4/T8)', () => {
-  const HD_LINK = 'https://www.homedepot.com/order/view/W12345678';
+describe('Home Depot job linking and dry run (card f9e131f8 T4)', () => {
+  const PDF = new TextEncoder().encode('%PDF-1.4 receipt');
+  const TARGET = { bucket: { put: vi.fn(async () => ({})) } as never, origin: 'https://cotiza.test' };
   const hdReceipt = (over: Partial<GmailInvoiceMessage> = {}) =>
     msg({
       from: 'Home Depot <HomeDepot@email.homedepot.com>',
       subject: 'Your Home Depot receipt for order #W12345678',
       bodyText: 'Order Total $143.27\nPlaced on November 20, 2026\nJob Name: 4123 N Kedzie',
       attachmentNames: [],
-      receiptUrl: HD_LINK,
+      pdf: PDF,
       ...over,
     });
 
@@ -1225,10 +1208,9 @@ describe('Home Depot job linking and dry run (card f9e131f8 T4/T8)', () => {
         throw new Error('unexpected query');
       }),
     };
-    const target = { bucket: {} as never, origin: 'https://cotiza.test' };
-    const base = { title, date: '2026-11-20', total: 143.27, noReceipt: true };
-    await logExpense(j as never, store as never, target, 'u', { ...base, sourceKey: 'hd-w1', description: 'Home Depot order #W1 (hd-w1)', jobId: 'job-1' }, vi.fn() as never);
-    await logExpense(j as never, store as never, target, 'u', { ...base, sourceKey: 'hd-w2', description: 'Home Depot order #W2 (hd-w2)' }, vi.fn() as never);
+    const base = { title, date: '2026-11-20', total: 143.27 };
+    await logExpense(j as never, store as never, TARGET, 'u', { ...base, sourceKey: 'hd-w1', description: 'Home Depot order #W1 (hd-w1)', jobId: 'job-1' }, PDF);
+    await logExpense(j as never, store as never, TARGET, 'u', { ...base, sourceKey: 'hd-w2', description: 'Home Depot order #W2 (hd-w2)' }, PDF);
     const creates = j.graphqlRequest.mock.calls.filter(([q]) => q === EXPENSE_CREATE_QUERIES.EXPENSE_CREATE);
     expect(creates).toHaveLength(2);
     expect((creates[0][1] as { input: Record<string, unknown> }).input.linkedJobId).toBe('job-1');
@@ -1240,10 +1222,10 @@ describe('Home Depot job linking and dry run (card f9e131f8 T4/T8)', () => {
     await expect(logExpense(
       j as never,
       { prepare: () => ({ bind: () => ({ run: async () => ({ meta: { changes: 1 } }), first: async () => null }) }) } as never,
-      { bucket: {} as never, origin: 'https://cotiza.test' },
+      TARGET,
       'u',
-      { sourceKey: 'hd-w3', title: 'Home Depot W3', description: 'Home Depot order #W3 (hd-w3)', date: '2026-11-20', total: 143.27, noReceipt: true, jobId: 'not a real id!' },
-      vi.fn() as never,
+      { sourceKey: 'hd-w3', title: 'Home Depot W3', description: 'Home Depot order #W3 (hd-w3)', date: '2026-11-20', total: 143.27, jobId: 'not a real id!' },
+      PDF,
     )).rejects.toThrow(/jobId/);
     expect(j.graphqlRequest).not.toHaveBeenCalled();
   });

@@ -692,6 +692,71 @@ describe('EmailContextService', () => {
     });
   });
 
+  describe('fetchInvoiceMessages with a Home Depot receipt', () => {
+    /** A one-page PDF with one line of text per entry. */
+    const pdfWith = (lines: string[]) => {
+      const content = `BT /F1 12 Tf 14 TL 50 700 Td ${lines.map((line) => `(${line}) Tj T*`).join(' ')} ET`;
+      const objects = [
+        '<</Type/Catalog/Pages 2 0 R>>', '<</Type/Pages/Kids[3 0 R]/Count 1>>',
+        '<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>',
+        `<</Length ${content.length}>>stream\n${content}\nendstream`, '<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>',
+      ];
+      let pdf = '%PDF-1.4\n';
+      const offsets = objects.map((object, i) => { const at = pdf.length; pdf += `${i + 1} 0 obj${object}endobj\n`; return at; });
+      const xref = pdf.length;
+      pdf += `xref\n0 6\n0000000000 65535 f \n${offsets.map((at) => `${String(at).padStart(10, '0')} 00000 n \n`).join('')}trailer<</Size 6/Root 1 0 R>>\nstartxref\n${xref}\n%%EOF`;
+      return pdf;
+    };
+    const urlSafe = (text: string) => btoa(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const mail = (from: string) => ({
+      threadId: 't', payload: {
+        mimeType: 'multipart/mixed', headers: [{ name: 'From', value: from }, { name: 'Subject', value: 'Your receipt' }],
+        parts: [{ mimeType: 'text/plain', body: { data: btoa('Find attached your receipt.') } }, { mimeType: 'application/pdf', filename: 'Receipt.pdf', body: { attachmentId: 'att' } }],
+      },
+    });
+    const HOME_DEPOT = 'The Home Depot <HomeDepot@order.homedepot.com>';
+    const fetchWith = async (mails: Record<string, string>, attachment: (id: string) => string | null) => {
+      const fetchMock = vi.fn(async (input: string) => {
+        const url = String(input);
+        const ok = (value: unknown) => ({ ok: true, json: async () => value });
+        if (url.includes('/attachments/')) {
+          const data = attachment(url.split('/messages/')[1].split('/')[0]);
+          return data === null ? { ok: false, status: 500 } : ok({ data });
+        }
+        if (url.includes('/messages?')) return ok({ messages: url.includes('homedepot') ? Object.keys(mails).map((id) => ({ id, threadId: 't' })) : [] });
+        if (url.includes('/messages/')) return ok(mail(mails[url.split('/messages/')[1].split('?')[0]]));
+        return ok({ access_token: 'test-access-token', expires_in: 3600, token_type: 'Bearer' });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const service = new EmailContextService(VALID_CREDENTIALS.clientId, VALID_CREDENTIALS.clientSecret, VALID_CREDENTIALS.refreshToken);
+      return { messages: await service.fetchInvoiceMessages(), fetchMock };
+    };
+
+    it('brings the attached PDF and its text, line by line', async () => {
+      const pdf = pdfWith(['12 N Example StPO / Job Name', 'Order Total $65.00']);
+      const { messages } = await fetchWith({ m1: HOME_DEPOT }, () => urlSafe(pdf));
+      expect(messages[0].pdfText).toMatch(/^12 N Example StPO \/ Job Name\s*\nOrder Total \$65\.00/);
+      expect(new TextDecoder().decode(messages[0].pdf!)).toBe(pdf);
+    });
+
+    it('leaves out only the email whose attachment could not be read, so the next run reads it again', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { messages } = await fetchWith({ m1: HOME_DEPOT, m2: HOME_DEPOT }, (id) => (id === 'm1' ? null : urlSafe(pdfWith(['x']))));
+      expect(messages.map((message) => message.id)).toEqual(['m2']);
+    });
+
+    it('keeps an email whose PDF has no readable text', async () => {
+      const { messages } = await fetchWith({ m1: HOME_DEPOT }, () => urlSafe('%PDF-1.4 broken'));
+      expect([messages.length, messages[0].pdfText]).toEqual([1, '']);
+    });
+
+    it('does not open attachments of other senders', async () => {
+      const { messages, fetchMock } = await fetchWith({ m1: 'Someone <homedepot.com@example.com>' }, () => urlSafe('%PDF-'));
+      expect(messages[0].pdf).toBeNull();
+      expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/attachments/'))).toBe(false);
+    });
+  });
+
   describe('addLabel', () => {
     it('reports Gmail 500 when the label create fails', async () => {
       const tokenResponse = { access_token: 'test-access-token', expires_in: 3600, token_type: 'Bearer' };

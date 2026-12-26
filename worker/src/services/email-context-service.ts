@@ -7,6 +7,7 @@ const INVOICE_BODY_MAX_CHARS = 50_000;
 const INVOICE_HTML_MAX_CHARS = 200_000;
 /** Home Depot promos can outnumber receipts, so it gets its own capped query (card f9e131f8 T3). */
 const HOME_DEPOT_CANDIDATES = 25;
+const HOME_DEPOT_ADDRESS = /@(?:[a-z0-9-]+\.)*homedepot\.com(?![.\w-])/i;
 const OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const API_TIMEOUT_MS = 8_000;
 
@@ -438,13 +439,28 @@ export class EmailContextService {
     for (const ref of refs) {
       const msg = await this.apiFetch<GmailMessage>(accessToken, `/messages/${ref.id}?format=full`);
       if (this.lastReadFailed || !msg) throw new Error('Gmail invoice message read failed');
-      const collected = { texts: [] as string[], names: [] as string[], htmls: [] as string[] };
+      const collected = { texts: [] as string[], names: [] as string[], htmls: [] as string[], attachments: [] as Array<{ filename: string; attachmentId: string }> };
       collectMimeParts(msg.payload, collected);
+      const from = this.getHeader(msg.payload?.headers ?? [], 'From');
+      // Most Home Depot receipts carry their total, day and job name only in the attached PDF (card f9e131f8).
+      const pdfPart = HOME_DEPOT_ADDRESS.test(from) ? collected.attachments.find((part) => /\.pdf$/i.test(part.filename)) : undefined;
+      let pdf: Uint8Array | null = null;
+      let pdfText = '';
+      if (pdfPart) {
+        const file = await this.fetchAttachment(ref.id, pdfPart.attachmentId);
+        // One unreadable attachment must not stop the other emails; the next run reads this one again.
+        this.lastReadFailed = false;
+        if (!file.ok) { console.error(`[invoice-inbox] receipt attachment not read: ${file.reason}`); continue; }
+        pdf = Uint8Array.from(atob(file.data.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+        pdfText = await readPdfText(pdf).catch(() => '');
+      }
       messages.push({
         id: ref.id,
         threadId: msg.threadId,
-        from: this.getHeader(msg.payload?.headers ?? [], 'From'),
+        from,
         subject: this.getHeader(msg.payload?.headers ?? [], 'Subject'),
+        pdf,
+        pdfText,
         bodyText: (() => {
           const text = collected.texts.map((data) => this.decodeBase64(data, Infinity)).filter(Boolean).join('\n').slice(0, INVOICE_BODY_MAX_CHARS);
           if (text.trim()) return text;
@@ -453,11 +469,7 @@ export class EmailContextService {
         })(),
         snippet: msg.snippet,
         attachmentNames: collected.names,
-        receiptUrl: (() => {
-          // A Home Depot e-receipt is a web link, not a PDF; keep it for T8, but only for a Home Depot sender.
-          const html = collected.htmls.map((data) => this.decodeBase64(data, INVOICE_HTML_MAX_CHARS)).join('\n').slice(0, INVOICE_HTML_MAX_CHARS);
-          return squareInvoiceLink(html) ?? (/@(?:[a-z0-9-]+\.)*homedepot\.com(?![.\w-])/i.test(this.getHeader(msg.payload?.headers ?? [], 'From')) ? homeDepotReceiptLink(html) : null);
-        })(),
+        receiptUrl: squareInvoiceLink(collected.htmls.map((data) => this.decodeBase64(data, INVOICE_HTML_MAX_CHARS)).join('\n').slice(0, INVOICE_HTML_MAX_CHARS)),
       });
     }
     return messages;
@@ -563,16 +575,12 @@ export function squareInvoiceLink(html: string): string | null {
   return links.size === 1 ? [...links][0] : null;
 }
 
-/** The one Home Depot order/receipt link in an email body; null when none or more than one. Requires https and compares without query/fragment, so tracking parameters do not hide the order. */
-export function homeDepotReceiptLink(html: string): string | null {
-  const links = new Set<string>();
-  for (const match of html.matchAll(/https:\/\/[^\s"'<>()]+/g)) {
-    let url: URL;
-    try { url = new URL(match[0].replace(/&amp;/g, '&')); } catch { continue; }
-    if (!/^(?:www\.)?homedepot\.com$/.test(url.hostname) || url.username || url.password) continue;
-    links.add(`${url.origin}${url.pathname}`);
-  }
-  return links.size === 1 ? [...links][0] : null;
+/** The text of a PDF, line by line. */
+export async function readPdfText(pdf: Uint8Array): Promise<string> {
+  const { extractText, getDocumentProxy } = await import('unpdf');
+  // The reader takes its input over, so it gets a copy.
+  const { text } = await extractText(await getDocumentProxy(pdf.slice()), { mergePages: false });
+  return text.join('\n');
 }
 
 /** Extract the email address from a "Name <email@example.com>" header value. */

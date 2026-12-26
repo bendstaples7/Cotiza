@@ -90,6 +90,18 @@ describe('logExpense', () => {
     expect(creates(j)).toHaveLength(1);
   });
 
+  it('attaches a PDF the caller already has, and creates nothing when it is not one', async () => {
+    const { receiptUrl: _r, ...input } = INPUT;
+    const j = jobber(created);
+    const db = writesDb();
+    const refused = await logExpense(j as never, db as never, TARGET(), 'u', input, new TextEncoder().encode('<html>'));
+    expect(refused).toMatchObject({ outcome: 'failed', failure: { code: 'receipt_unavailable', detail: 'not_a_pdf' } });
+    expect(creates(j)).toHaveLength(0);
+    const r = await logExpense(j as never, db as never, TARGET(), 'u', input, new TextEncoder().encode('%PDF-1.4 receipt'));
+    expect(r).toMatchObject({ outcome: 'created', receipt: { submitted: true } });
+    expect(String((creates(j)[0][1] as { input: Record<string, unknown> }).input.receiptUrl)).toContain('/assistant-receipt/');
+  });
+
   it('does not create when Jobber already has an expense mentioning the source key', async () => {
     const j = jobber(created, [{ id: 'old', title: 'x', description: `logged ${KEY}` }]);
     const r = await logExpense(j as never, writesDb() as never, TARGET(), 'u', INPUT, pdf());
