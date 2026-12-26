@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,readFile,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {selectPayments,receiptId,validatePdf,saveReceipt,run,BILLING} from '../../scripts/jobber-subscription-receipts.mjs';
+import {selectPayments,receiptId,validatePdf,saveReceipt,run,BILLING,paymentRows,pageOutline,wranglerCommand,failureLine} from '../../scripts/jobber-subscription-receipts.mjs';
 const url='https://secure.getjobber.com/accounts/billing_info/download_invoice/transaction/abc123';
 const bytes=Buffer.from('%PDF-1.4\n'+('fixture '.repeat(30))+'\n%%EOF');
 const rows=[{index:0,date:'Oct 24, 2026',amount:'$169.00 USD',paid:true},{index:1,date:'Sep 24, 2026',amount:'$169.00 USD',paid:true}];
@@ -67,4 +67,39 @@ test('runner refuses login redirect and closes browser',async()=>{
  const browser={defaultBrowserContext:()=>({setCookie:async()=>{}}),newPage:async()=>({goto:async()=>{},url:()=> 'https://secure.getjobber.com/login'}),close:async()=>{closed=true;}};
  await assert.rejects(run({month:'2026-10',outputDir:'.',session:'s=x',launch:async()=>browser}),/login/);
  assert.equal(closed,true);
+});
+test('missing payment history writes a page outline and names the step',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'jobber-receipt-'));
+ let closed=false;
+ const timeout=Object.assign(new Error('Waiting failed: 30000ms exceeded'),{name:'TimeoutError'});
+ const outline={headings:['H2: Billing history']};
+ const page={goto:async()=>{},url:()=>BILLING,waitForFunction:async()=>{throw timeout;},evaluate:async fn=>fn===pageOutline?outline:undefined};
+ const browser={defaultBrowserContext:()=>({setCookie:async()=>{}}),newPage:async()=>page,close:async()=>{closed=true;}};
+ try{
+  await assert.rejects(run({month:'2026-10',outputDir:join(dir,'out'),session:'session=private-value',launch:async()=>browser}),timeout);
+  assert.deepEqual(JSON.parse(await readFile(join(dir,'out','billing-page-outline.json'),'utf8')),outline);
+  assert.equal(closed,true);
+  assert.equal(failureLine(timeout),'Subscription receipt download failed at payment history (TimeoutError). No expense or payment was created.');
+  assert.ok(!failureLine(new TypeError('session=private-value')).includes('private-value'));
+ }finally{await rm(dir,{recursive:true,force:true});}
+});
+test('session read runs wrangler with node, not npx',()=>{
+ const [command,args]=wranglerCommand();
+ assert.equal(command,process.execPath);
+ assert.ok(args[0].endsWith(join('node_modules','wrangler','bin','wrangler.js')));
+ assert.ok(!args[0].includes(join('worker','node_modules')));
+});
+test('page outline masks every digit',()=>{
+ globalThis.document={querySelectorAll:selector=>selector==='h1,h2,h3,h4'?[{tagName:'H2',textContent:' Invoice 1234567  $12.00 '}]:[]};
+ try{assert.deepEqual(pageOutline().headings,['H2: Invoice ####### $##.##']);}
+ finally{delete globalThis.document;}
+});
+test('payment rows come from the one section owner',()=>{
+ const dd={previousElementSibling:{textContent:'Oct 9, 2026'},textContent:'$12.00 USDReceipt',querySelector:()=>({})};
+ globalThis.window={__paymentSection:()=>({querySelectorAll:()=>[dd]})};
+ try{
+  assert.deepEqual(paymentRows(),[{index:0,date:'Oct 9, 2026',amount:'$12.00 USD',paid:true}]);
+  globalThis.window.__paymentSection=()=>null;
+  assert.deepEqual(paymentRows(),[]);
+ }finally{delete globalThis.window;}
 });
