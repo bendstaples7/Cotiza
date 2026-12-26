@@ -459,6 +459,8 @@ describe('EmailContextService', () => {
         VALID_CREDENTIALS.refreshToken,
       );
       const messages = await service.fetchInvoiceMessages();
+      // Gmail binds OR to the words beside it: without brackets on each side a paid-invoice email needs an attachment too.
+      expect(decodeURIComponent(String(fetchMock.mock.calls[1][0]))).toContain('((has:attachment filename:pdf) OR (from:messaging.squareup.com subject:"You paid an invoice"))');
 
       const listUrl = decodeURIComponent(fetchMock.mock.calls[1][0] as string);
       expect(listUrl).toContain('messaging.squareup.com');
