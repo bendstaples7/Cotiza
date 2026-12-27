@@ -31,6 +31,7 @@ import assistantReceiptRoutes, { sweepExpiredReceipts } from './routes/assistant
 import reportRoutes from './routes/reports.js';
 import opsAssistantRoutes from './routes/ops-assistant.js';
 import leadRoutes from './routes/leads.js';
+import mailboxConnectRoutes, { officeMailboxKey } from './routes/mailbox-connect.js';
 
 const app = new Hono<{ Bindings: Bindings }>();
 
@@ -191,6 +192,7 @@ app.route('/api/systems', systemsRoutes);
 app.route('/api', reviewRoutes);
 app.route('/api/dashboard', dashboardRoutes);
 app.route('/api/invoice-inbox', invoiceInboxRoutes);
+app.route('/api/mailbox', mailboxConnectRoutes);
 
 // Error handler (must be registered after routes)
 app.onError(errorHandler);
@@ -211,11 +213,11 @@ export default {
     ) {
       // One scan per mailbox key: vendor invoices and Home Depot receipts arrive in
       // different mailboxes (card f9e131f8 T10). One after another, so Jobber is never asked twice at once.
-      const services = [env.GMAIL_REFRESH_TOKEN, env.GMAIL_REFRESH_TOKEN_OFFICE]
+      const mailboxes = async () => [env.GMAIL_REFRESH_TOKEN, await officeMailboxKey(env)]
         .filter((token): token is string => Boolean(token?.trim()))
         .map((token) => new EmailContextService(env.GMAIL_CLIENT_ID, env.GMAIL_CLIENT_SECRET, token));
       const dryRun = async () => {
-        for (const service of services) await runInvoiceInboxScan(service, env.DB);
+        for (const service of await mailboxes()) await runInvoiceInboxScan(service, env.DB);
       };
       if (env.INVOICE_INBOX_GO_LIVE === 'true') {
         ctx.waitUntil((async () => {
@@ -238,7 +240,7 @@ export default {
             await dryRun();
             return;
           }
-          for (const service of services) await runInvoiceInboxScan(service, env.DB, live);
+          for (const service of await mailboxes()) await runInvoiceInboxScan(service, env.DB, live);
         })());
       } else {
         ctx.waitUntil(dryRun());
