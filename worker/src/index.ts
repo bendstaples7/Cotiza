@@ -178,6 +178,8 @@ app.route('/', opsAssistantRoutes);
 // API routes
 app.route('/api/reports', reportRoutes);
 app.route('/api/auth', authRoutes);
+// Public, so it stays above the '/api' routes: their sign-in check would answer it with 401.
+app.route('/api/mailbox', mailboxConnectRoutes);
 app.route('/api/media', mediaRoutes);
 app.route('/api/posts', postRoutes);
 app.route('/api/channels', channelRoutes);
@@ -192,7 +194,6 @@ app.route('/api/systems', systemsRoutes);
 app.route('/api', reviewRoutes);
 app.route('/api/dashboard', dashboardRoutes);
 app.route('/api/invoice-inbox', invoiceInboxRoutes);
-app.route('/api/mailbox', mailboxConnectRoutes);
 
 // Error handler (must be registered after routes)
 app.onError(errorHandler);
