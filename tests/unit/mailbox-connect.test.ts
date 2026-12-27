@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import worker from '../../worker/src/index.js';
 import app, { officeMailboxKey } from '../../worker/src/routes/mailbox-connect.js';
 
 const KEY = 'ab'.repeat(32);
@@ -38,6 +39,14 @@ afterEach(() => {
 });
 
 describe('connecting the office mailbox', () => {
+  it('opens Google from a plain link, without a Cotiza sign-in', async () => {
+    const res = await worker.fetch(new Request('https://worker.test/api/mailbox/connect'), env(), {} as never);
+    expect(res.status).toBe(302);
+    const url = new URL(res.headers.get('location')!);
+    expect(url.host).toBe('accounts.google.com');
+    expect(url.searchParams.get('redirect_uri')).toBe('https://worker.test/api/mailbox/callback');
+  });
+
   it('asks Google for a lasting key that can read and label', async () => {
     const { url } = await start();
     expect(url.origin).toBe('https://accounts.google.com');
