@@ -43,7 +43,7 @@ export async function encrypt(text: string, keyHex: string): Promise<string> {
   return bytesToHex(iv) + ':' + bytesToHex(new Uint8Array(ciphertext));
 }
 
-async function decrypt(encryptedText: string, keyHex: string): Promise<string> {
+export async function decrypt(encryptedText: string, keyHex: string): Promise<string> {
   const parts = encryptedText.split(':');
   if (parts.length !== 2) throw new Error('Invalid encrypted format');
   const iv = hexToBytes(parts[0]);
