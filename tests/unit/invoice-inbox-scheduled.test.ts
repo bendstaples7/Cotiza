@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 
-const { scan, open, keepAlive, KEEPALIVE_CRON } = vi.hoisted(() => ({
+const { scan, open, keepAlive, officeKey, KEEPALIVE_CRON } = vi.hoisted(() => ({
+  officeKey: vi.fn(async (): Promise<string | null> => null),
   scan: vi.fn(async () => {}),
   open: vi.fn(async () => {
     throw new Error('jobber down');
@@ -21,6 +22,11 @@ vi.mock('../../worker/src/scheduled/jobber-session-keepalive.js', async (importO
   ...(await importOriginal<typeof import('../../worker/src/scheduled/jobber-session-keepalive.js')>()),
   handleJobberSessionKeepAlive: keepAlive,
   JOBBER_SESSION_KEEPALIVE_CRON: KEEPALIVE_CRON,
+}));
+
+vi.mock('../../worker/src/routes/mailbox-connect.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../worker/src/routes/mailbox-connect.js')>()),
+  officeMailboxKey: officeKey,
 }));
 
 import worker from '../../worker/src/index.js';
@@ -86,20 +92,17 @@ describe('invoice inbox scheduled pass', () => {
     expect(scan).toHaveBeenCalledTimes(1);
   });
 
-  it('scans the office mailbox too when its key is set, each with its own Gmail service', async () => {
-    await run({ GMAIL_REFRESH_TOKEN_OFFICE: 'office-refresh' });
+  it('scans the office mailbox too when it is connected, each with its own Gmail service', async () => {
+    officeKey.mockResolvedValueOnce('office-refresh');
+    await run({});
     expect(scan).toHaveBeenCalledTimes(2);
     const calls = scan.mock.calls as unknown as unknown[][];
     expect(calls[0][0]).not.toBe(calls[1][0]);
   });
 
-  it('ignores a blank office key', async () => {
-    await run({ GMAIL_REFRESH_TOKEN_OFFICE: '  ' });
-    expect(scan).toHaveBeenCalledTimes(1);
-  });
-
   it('falls back to a dry run of every mailbox when the go-live Jobber setup throws', async () => {
-    await run({ GMAIL_REFRESH_TOKEN_OFFICE: 'office-refresh', INVOICE_INBOX_GO_LIVE: 'true' });
+    officeKey.mockResolvedValueOnce('office-refresh');
+    await run({ INVOICE_INBOX_GO_LIVE: 'true' });
     expect(open).toHaveBeenCalledTimes(1);
     expect(scan).toHaveBeenCalledTimes(2);
     expect((scan.mock.calls as unknown as unknown[][]).every((call) => call.length === 2)).toBe(true);
