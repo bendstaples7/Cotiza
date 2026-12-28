@@ -65,10 +65,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setLoading(false);
         }
       })
-      .catch(() => {
-        clearToken();
-        setLoading(false);
-      });
+      // Only the server can end a session: after a lost connection the next load signs in again.
+      .catch(() => setLoading(false));
   }, [runSystemsCheck]);
 
   const login = useCallback(async (credential: string) => {
