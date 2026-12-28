@@ -97,6 +97,7 @@ export async function verifySession(): Promise<{ valid: boolean; user?: User }> 
     method: 'POST',
     headers: { ...authHeaders() },
   });
+  if (res.status === 401) return { valid: false };
   return handleResponse(res);
 }
 
