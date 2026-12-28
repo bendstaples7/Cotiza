@@ -139,39 +139,6 @@ app.post('/api/admin/backfill-deathclock', async (c) => {
   }
 });
 
-/**
- * GET /api/admin/dev-secrets/gmail
- * Export Gmail OAuth credentials for local .dev.vars setup.
- * Protected by Authorization: Bearer <DEV_SECRETS_KEY> — a dedicated secret,
- * not CLOUDFLARE_API_TOKEN. Route returns 404 when DEV_SECRETS_KEY is unset.
- */
-app.get('/api/admin/dev-secrets/gmail', async (c) => {
-  const expected = (c.env.DEV_SECRETS_KEY || '').trim();
-  if (!expected) {
-    return c.json({ error: 'Not found' }, 404);
-  }
-
-  const authHeader = c.req.header('Authorization') || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
-
-  if (!token || token !== expected) {
-    return c.json({ error: 'Unauthorized' }, 401);
-  }
-
-  const { GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, GMAIL_REFRESH_TOKEN } = c.env;
-  if (!GMAIL_CLIENT_ID?.trim() || !GMAIL_CLIENT_SECRET?.trim() || !GMAIL_REFRESH_TOKEN?.trim()) {
-    return c.json({ error: 'Gmail secrets not configured on this worker' }, 404);
-  }
-
-  return c.json({
-    GMAIL_CLIENT_ID,
-    GMAIL_CLIENT_SECRET,
-    GMAIL_REFRESH_TOKEN,
-  }, 200, {
-    'Cache-Control': 'no-store',
-  });
-});
-
 // Assistant MCP + its own OAuth. Jobber credentials stay on the server.
 app.route('/', opsAssistantRoutes);
 

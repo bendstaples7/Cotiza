@@ -35,11 +35,6 @@ export interface Bindings {
   /** Secret key for admin operations (e.g. deathclock backfill). */
   BACKFILL_SECRET_KEY: string;
   /**
-   * Separate key for exporting dev-only secrets (e.g. Gmail creds to local .dev.vars).
-   * Must NOT reuse CLOUDFLARE_API_TOKEN. Route is disabled when unset.
-   */
-  DEV_SECRETS_KEY?: string;
-  /**
    * Key guarding GET /health/pipelines (deep read-only pipeline probes used by
    * the post-deploy CI smoke test). Route is skipped (503) when unset.
    */

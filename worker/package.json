@@ -10,7 +10,6 @@
     "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy && node scripts/sync-rules.mjs --push && node scripts/sync-catalog.mjs --push",
     "sync-secrets": "node scripts/sync-secrets.mjs",
     "sync-secrets:dry-run": "node scripts/sync-secrets.mjs --dry-run",
-    "pull-gmail-secrets": "node scripts/pull-gmail-secrets.mjs",
     "build": "tsc -b"
   },
   "dependencies": {
