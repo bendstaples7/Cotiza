@@ -24,11 +24,6 @@ FRONTEND_URL=
 CLOUDFLARE_ACCOUNT_ID=
 CLOUDFLARE_API_TOKEN=
 
-# Dedicated key for pulling Gmail secrets into local .dev.vars (worker/scripts/pull-gmail-secrets.mjs).
-# Set the same value in production via: wrangler secret put DEV_SECRETS_KEY
-# Do NOT reuse CLOUDFLARE_API_TOKEN.
-DEV_SECRETS_KEY=
-
 # Optional: guards GET /health/pipelines (deep, read-only probes of OpenAI / GitHub
 # cookie-refresh / Instagram Graph). Used by the post-deploy CI smoke test.
 # When unset, /health/pipelines returns 503 (skipped) and CI skips the probe step.

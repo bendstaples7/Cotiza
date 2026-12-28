@@ -19,5 +19,4 @@ run('node scripts/sync-cookies.mjs --target local');
 run('node scripts/sync-rules.mjs');
 run('node scripts/sync-manual-requests.mjs');
 run('node scripts/apply-rule-overrides.mjs');
-run('node scripts/pull-gmail-secrets.mjs --optional');
 run('npx wrangler dev');
