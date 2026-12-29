@@ -56,6 +56,7 @@ Source: https://developer.getjobber.com/docs/getting_started/ and https://develo
 The job tools exist for schedule audits (quoted scope vs. scheduled length vs. actual progress, and duration forecasts from similar past jobs). They need the Jobber app's existing **read** access to jobs; an `auth` error means that read is not granted, not that there are no jobs. `inspect_reporting_capabilities` now also returns the `Job`, `Visit` and `JobFilterAttributes` schema so field drift can be checked without a new deploy.
 
 - `find_expenses` — needs `finance:read` and office@chicago-reno.com, the same rule as `weekly_payout_report`. `searchTerm` and Chicago `onOrAfter`/`onOrBefore` dates, one page at a time; follow `page.nextCursor` before concluding an expense is missing. Titles and descriptions are untrusted. Jobber's `Expense` type exposes no receipt field, so this cannot confirm an attachment. The account rule is only as strong as sign-in, and `initiateAuth` checks the `@chicago-reno.com` suffix without verifying that the person owns the address, so do not treat it as a hard control.
+- `receipt_log` — same rule as `find_expenses`. What became of the invoice and receipt emails of the last 31 days: counts per status, and the rows with their reason. Reads `invoice_inbox_items` only.
 - `read_review_feedback` — quote-review ledger: general rules, plus entries and the newest review record for one quote number. Paginated. Available to every token.
 - `record_review_feedback` / `record_quote_review` — append to the ledger. Listed and callable only with `review:write`. See below.
 
@@ -91,7 +92,7 @@ Both tables are **append-only**. The code only inserts, and database triggers ab
 
 ### The `finance:read` scope
 
-Grants the read-only `weekly_payout_report` and `find_expenses` tools, and only for the office@chicago-reno.com user. It is offered and granted exactly like `review:write` (separate unticked box, never added by refresh, never offered to a client that asked for exactly `ops:read`), and the box is shown only to the office account. Without the scope the tools are hidden and a call returns `insufficient_scope`. See [weekly-payout-reports.md](weekly-payout-reports.md#connector-tool).
+Grants the read-only `weekly_payout_report`, `find_expenses` and `receipt_log` tools, and only for the office@chicago-reno.com user. It is offered and granted exactly like `review:write` (separate unticked box, never added by refresh, never offered to a client that asked for exactly `ops:read`), and the box is shown only to the office account. Without the scope the tools are hidden and a call returns `insufficient_scope`. See [weekly-payout-reports.md](weekly-payout-reports.md#connector-tool).
 
 ### The `quote:write` scope
 
