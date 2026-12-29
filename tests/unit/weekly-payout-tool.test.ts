@@ -148,6 +148,7 @@ describe('finance:read scope', () => {
     const other = await toolPayload(await handleMcpPost(call.clone(), deps(financePrincipal, dbFor('ben@chicago-reno.com'))));
     expect((other.payload.failure as { code: string }).code).toBe('forbidden_user');
 
+    expect(await toolNames(await handleMcpPost(mcp('tools/list'), deps(financePrincipal, dbFor(OFFICE))))).toContain('receipt_log');
     const db = dbFor(OFFICE);
     const counts = [{ status: 'uncertain', count: 1, amount: 20 }];
     const items = [{ status: 'uncertain', reason: 'no job found', vendor: 'Home Depot', amount: 20 }];
