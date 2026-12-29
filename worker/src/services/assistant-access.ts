@@ -122,6 +122,7 @@ export function redirectUriAllowed(uri: string): boolean {
   if (uri.startsWith('https://chatgpt.com/connector/oauth/') && uri.length <= 180) return true;
   if (uri === 'https://claude.ai/api/mcp/auth_callback') return true;
   if (uri === 'https://claude.com/api/mcp/auth_callback') return true;
+  if (uri === 'https://antigravity.google/oauth-callback') return true; // Gemini on the user's computer
   if (uri === 'http://127.0.0.1:8787/oauth/exercise-callback') return true;
   if (uri === 'http://localhost:8787/oauth/exercise-callback') return true;
   return false;

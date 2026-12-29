@@ -113,12 +113,14 @@ describe('assistant auth', () => {
     expect(db._stmts[0].bind.mock.calls[0]).toEqual(['tok-1', 'user-a']);
   });
 
-  it('allows only the ChatGPT and local exercise redirect URLs', () => {
+  it('allows only the ChatGPT, Claude, Gemini and local exercise redirect URLs', () => {
     expect(redirectUriAllowed('https://chatgpt.com/connector_platform_oauth_redirect')).toBe(true);
     expect(redirectUriAllowed('https://chatgpt.com/connector/oauth/abc')).toBe(true);
     expect(redirectUriAllowed('http://127.0.0.1:8787/oauth/exercise-callback')).toBe(true);
     expect(redirectUriAllowed('https://claude.ai/api/mcp/auth_callback')).toBe(true);
     expect(redirectUriAllowed('https://claude.com/api/mcp/auth_callback')).toBe(true);
+    expect(redirectUriAllowed('https://antigravity.google/oauth-callback')).toBe(true);
+    expect(redirectUriAllowed('https://antigravity.google/oauth-callback/extra')).toBe(false);
     expect(redirectUriAllowed('https://claude.ai/api/mcp/auth_callback/extra')).toBe(false);
     expect(redirectUriAllowed('https://evil.example/callback')).toBe(false);
   });
