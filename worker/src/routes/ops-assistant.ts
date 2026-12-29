@@ -53,6 +53,7 @@ import {
 import {
   FINANCE_READ_TOOLS,
   FINANCE_READ_TOOL_NAMES,
+  readReceiptLog,
   callFinanceTool,
   connectorUserCanReadPayouts,
 } from '../services/weekly-payout-tool.js';
@@ -428,6 +429,8 @@ export async function handleMcpPost(request: Request, deps: {
         ? await callLeadTool(deps.db, principal, name, args, deps.jobber)
         : name === 'weekly_payout_report'
         ? await callFinanceTool(deps.jobber, name, args)
+        : name === 'receipt_log'
+        ? await readReceiptLog(deps.db)
         : SKILL_TOOL_NAMES.has(name)
         ? (deps.skills
           ? await callSkillTool(deps.skills, name, args)

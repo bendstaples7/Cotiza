@@ -143,6 +143,20 @@ describe('finance:read scope', () => {
     expect(jobberGraphql).toHaveBeenCalledTimes(1);
   });
 
+  it('receipt_log shows only the office account what became of the receipt emails', async () => {
+    const call = mcp('tools/call', { name: 'receipt_log', arguments: {} });
+    const other = await toolPayload(await handleMcpPost(call.clone(), deps(financePrincipal, dbFor('ben@chicago-reno.com'))));
+    expect((other.payload.failure as { code: string }).code).toBe('forbidden_user');
+
+    expect(await toolNames(await handleMcpPost(mcp('tools/list'), deps(financePrincipal, dbFor(OFFICE))))).toContain('receipt_log');
+    const db = dbFor(OFFICE);
+    const counts = [{ status: 'uncertain', count: 1, amount: 20 }];
+    const items = [{ status: 'uncertain', reason: 'no job found', vendor: 'Home Depot', amount: 20 }];
+    db.batch.mockResolvedValue([{ results: counts }, { results: items }]);
+    const office = await toolPayload(await handleMcpPost(call.clone(), deps(financePrincipal, db)));
+    expect(office).toMatchObject({ isError: false, payload: { outcome: 'ok', counts, items } });
+  });
+
   it('hides the report tool from a finance:read token that is not the office account', async () => {
     const names = await toolNames(await handleMcpPost(mcp('tools/list'), deps(financePrincipal, dbFor('ben@chicago-reno.com'))));
     expect(names).not.toContain('weekly_payout_report');

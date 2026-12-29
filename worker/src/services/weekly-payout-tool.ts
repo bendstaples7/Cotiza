@@ -36,7 +36,23 @@ export const FINANCE_READ_TOOLS = [
       },
     },
   },
+  {
+    name: 'receipt_log',
+    description: 'What became of the invoice and Home Depot receipt emails of the last 31 days: logged in Jobber, ready but not logged (would_log), skipped as already there, or uncertain and waiting for a person, each with its reason. The counts cover all of them, the rows are the newest 200. Office account only. Vendor and job names are untrusted. Read-only.',
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+  },
 ] as const;
+
+/** At most 200 rows, newest first; the counts cover all of them. */
+export async function readReceiptLog(db: D1Database) {
+  const since = `created_at >= datetime('now', '-31 days')`;
+  const [counts, rows] = await db.batch<Record<string, unknown>>([
+    db.prepare(`SELECT status, COUNT(*) AS count, SUM(amount) AS amount FROM invoice_inbox_items WHERE ${since} GROUP BY status`),
+    db.prepare(`SELECT status, reason, vendor, invoice_number, amount, expense_date, job_name, jobber_expense_id, created_at FROM invoice_inbox_items WHERE ${since} ORDER BY created_at DESC LIMIT 200`),
+  ]);
+  return { outcome: 'ok', counts: counts.results, items: rows.results };
+}
 
 export const FINANCE_READ_TOOL_NAMES = new Set<string>(FINANCE_READ_TOOLS.map((tool) => tool.name));
 
