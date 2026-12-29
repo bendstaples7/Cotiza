@@ -1067,6 +1067,10 @@ describe('Home Depot job matching (card f9e131f8 T4)', () => {
     expect(await matchTyped(typed, [atStreet('job-1', '4123 North Kedzie Ave')])).toBe('home depot receipt: no matching job');
   });
 
+  it.each([['4123 n Elm St', '4123 North Elm Street'], ['4123 N Elm Street', '4123 N Elm St.'], ['77 W Oak Avenue', '77 West Oak Ave']])('"%s" typed at the till finds the job at "%s"', async (typed, street) => {
+    expect(await matchTyped(typed, [atStreet('job-1', street), atStreet('job-2', '900 W Example St')])).toBe('job-1');
+  });
+
   it('two jobs at one address go to review, a change order does not count as a second job', async () => {
     const job = atStreet('job-1', '4123 N Kedzie Ave');
     expect(await matchTyped('4123 n kedzie', [job, atStreet('job-2', '4123 N Kedzie Ave')])).toBe('home depot receipt: several matching jobs');
