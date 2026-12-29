@@ -22,8 +22,12 @@ const JOB_PAGE_SIZE = 100;
 const MAX_JOB_PAGES = 10;
 /** Lowercase, letters and digits only, so "77 Elm St." and "77 elm st" compare. */
 const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
-/** squash for a job or a street, with "North" and "N" alike. */
-const squashPlace = (s: string) => squash(s.toLowerCase().replace(/\b(north|south|east|west)\b/g, (word) => word[0]));
+const STREET_WORDS: Record<string, string> = {
+  north: 'n', south: 's', east: 'e', west: 'w',
+  street: 'st', avenue: 'ave', av: 'ave', boulevard: 'blvd', drive: 'dr', road: 'rd', court: 'ct', place: 'pl', lane: 'ln', terrace: 'ter', parkway: 'pkwy',
+};
+/** squash for a job or a street, with "North" and "N", and "Street" and "St", alike. */
+const squashPlace = (s: string) => squash(s.toLowerCase().replace(/[a-z]+/g, (word) => STREET_WORDS[word] ?? word));
 /** What someone may type for a street line, cut only after a whole word: "77 N Elm Street" is "77 n elm" too, never "77 n el". */
 function streetKeys(street: string): string[] {
   const words = street.split(/\s+/).map(squashPlace).filter(Boolean);
